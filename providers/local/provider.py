@@ -103,12 +103,15 @@ class LocalStorageProvider(StorageProvider):
             raise ObjectNotFoundError(f"Object not found: {physical_key}")
 
         async def _stream() -> AsyncIterator[bytes]:
-            with open(target, "rb") as fh:
+            fh = await asyncio.to_thread(open, target, "rb")
+            try:
                 while True:
                     chunk = await asyncio.to_thread(fh.read, CHUNK_SIZE)
                     if not chunk:
                         break
                     yield chunk
+            finally:
+                await asyncio.to_thread(fh.close)
 
         return _stream()
 

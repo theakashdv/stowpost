@@ -87,6 +87,9 @@ class StowpostConfig:
     worker_poll_interval_sec: float = field(
         default_factory=lambda: float(os.environ.get("STOWPOST_WORKER_POLL_SEC", "1.0"))
     )
+    enable_worker: bool = field(
+        default_factory=lambda: os.environ.get("STOWPOST_ENABLE_WORKER", "true").lower() == "true"
+    )
 
     @property
     def sqlite_path(self) -> Path:

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 — Worker Leases, TUS Resumable Transfers & Delivery Hardening (2026-12-25)
+- **Worker Ownership & Lease Recovery (P05 / P11):** Added `migrations/004_worker_leases_and_tus.sql` (`worker_id`, `lease_expires_at`, `idempotency_key`), conditional atomic lease claiming and background heartbeat renewal in `JobWorker`, stale-lease-only crash recovery, `replay_dead_letter`, `cancel_job`, `verify_object` jobs, and `STOWPOST_ENABLE_WORKER=false` on `stowpost-api` in `compose.yaml`.
+- **TUS v1.0.0 Resumable Upload Protocol (P27 / P28):** Added `core/transfers/tus.py` (`TusUploadService`) and `server/api/tus_routes.py` (`/v1/tus` `OPTIONS`/`POST`/`HEAD`/`PATCH`/`GET`/`DELETE`), enforcing per-user upload isolation, pre-write `tus_uploads.reserved_bytes` quota reservation, crash-safe offset truncation/resume, `409` offset mismatch reporting, and idempotent single-quota finalization.
+- **Console Resumable Upload Client (P28):** Added `apps/console/src/tusClient.ts` and inline pause/resume/retry/cancel progress controls in `apps/console/src/App.tsx` with automatic cursor cleanup on sign-out.
+- **HTTP Range, Conditional & Revocation Delivery (P29):** Unified `stream_object_delivery_response` across `/v1/objects/{id}/download`, `/downloads/{id}`, `/videos/{id}`, and `/s/{share_token}` (`HEAD`, `206`/`416`, `If-None-Match` multi-ETag/weak `304`, `If-Range`, share `HEAD`/range without double-counting, HLS `.m3u8` ETag/`304`, and `501` on unsupported range providers).
+- **Versions, Quotas & Phase Ledger (P01–P12):** Added `VersionConflictError` optimistic version checks, `workspace_id` collaborator creation in `AuthService.create_user`, tenant-scoped provider lookup in `open_object_stream`, expired `tus_uploads` garbage collection, `tests/integration/test_foundry_p04_to_p29.py`, and `docs/engineering/phase-ledger.md`.
+
 ## 2.0.0 — FOUNDRY (2026-12-25)
 - **Additive Schema & Security Indexes:** Added `migrations/002_foundry_v2.sql` and `migrations/003_v2_security_indexes.sql` preserving byte-for-byte checksum compatibility with `migrations/001_initial.sql`.
 - **v1 Remediation & Hardening:** Fixed IDORs, API scope checks (`require_scope` / `require_admin`), DNS TXT domain verification (`is_verified = 1`), streaming `SpooledTemporaryFile` migrations and tar/gzip backups, overwrite quota deltas, GC retry semantics, WebP fallback handling, cache-first image routing, and crash recovery for stalled worker jobs.

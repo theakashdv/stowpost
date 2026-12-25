@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from pathlib import Path
 
 from core.config import StowpostConfig
 from core.metadata.db import Database, utcnow_iso
@@ -107,6 +108,20 @@ class LifecycleGarbageCollector:
                         (now, up["id"]),
                     )
                 cleaned_uploads += 1
+
+        with self.db.read() as conn:
+            stale_tus = conn.execute(
+                "SELECT id, staging_path FROM tus_uploads WHERE status IN ('created', 'uploading') AND expires_at <= ?",
+                (now,),
+            ).fetchall()
+        for tus_row in stale_tus:
+            Path(str(tus_row["staging_path"])).unlink(missing_ok=True)
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE tus_uploads SET status = 'expired', reserved_bytes = 0, updated_at = ? WHERE id = ? AND status IN ('created', 'uploading')",
+                    (now, tus_row["id"]),
+                )
+            cleaned_uploads += 1
 
         return {
             "expired_objects": expired_objects,

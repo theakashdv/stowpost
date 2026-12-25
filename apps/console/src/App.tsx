@@ -45,6 +45,13 @@ import {
 import { CommandPalette, PaletteNavItem } from './components/CommandPalette';
 import { ObjectInspector } from './components/ObjectInspector';
 import { StowpostLogo } from './Logo';
+import {
+  abortTusUpload,
+  clearTusCursors,
+  TusProgress,
+  tusCursorKey,
+  uploadFileResumable,
+} from './tusClient';
 import { DamSearchView } from './views/DamSearchView';
 import {
   BackupsDiagnosticsView,
@@ -226,6 +233,12 @@ function ConsoleApp() {
   const [selectedBucket, setSelectedBucket] = useState('');
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [previewObject, setPreviewObject] = useState<StorageObject | null>(null);
+  const [tusTask, setTusTask] = useState<{
+    file: File;
+    bucketId: string;
+    progress: TusProgress;
+    controller?: AbortController;
+  } | null>(null);
 
   const setStatus = useCallback((text: string, isError = false) => {
     setStatusBanner({ text, isError });
@@ -530,6 +543,9 @@ function ConsoleApp() {
             className="btn"
             onClick={async () => {
               try {
+                tusTask?.controller?.abort();
+                clearTusCursors();
+                setTusTask(null);
                 await apiFetch('/v1/auth/logout', { method: 'POST' });
                 qc.clear();
                 refreshAll();
@@ -763,6 +779,51 @@ function ConsoleApp() {
                   />
                 </label>
               )}
+              {activeBucketId && me.data && (
+                <label className="btn">
+                  <Upload size={14} /> Resumable Upload (Tus)
+                  <input
+                    type="file"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (!f || !me.data) return;
+                      const ctrl = new AbortController();
+                      setTusTask({
+                        file: f,
+                        bucketId: activeBucketId,
+                        progress: { status: 'uploading', confirmedBytes: 0, totalBytes: f.size },
+                        controller: ctrl,
+                      });
+                      uploadFileResumable({
+                        file: f,
+                        bucketId: activeBucketId,
+                        userEmail: me.data.email,
+                        signal: ctrl.signal,
+                        onProgress: (p) =>
+                          setTusTask((prev) => (prev ? { ...prev, progress: p } : null)),
+                      })
+                        .then((res) => {
+                          setStatus(`Resumable upload completed (${formatBytes(res.confirmedBytes)}).`);
+                          qc.invalidateQueries({ queryKey: ['objects'] });
+                          qc.invalidateQueries({ queryKey: ['usage'] });
+                        })
+                        .catch((err) => {
+                          if ((err as Error).name === 'AbortError') {
+                            setStatus('Resumable upload paused; offset saved for resume.');
+                          } else {
+                            const msg = getErrorMessage(err);
+                            setTusTask((prev) =>
+                              prev ? { ...prev, progress: { ...prev.progress, status: 'error', error: msg } } : null
+                            );
+                            setStatus(msg, true);
+                          }
+                        });
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
               {activeBucketId && (
                 <label className="btn">
                   <Clock size={14} /> Upload Temp (1h)
@@ -778,6 +839,93 @@ function ConsoleApp() {
                 </label>
               )}
             </div>
+
+            {tusTask && (
+              <div className="panel" aria-label="Resumable upload progress">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <div>
+                    <strong>Resumable Upload (Tus): {tusTask.file.name}</strong>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      Destination bucket: <span className="mono">{tusTask.bucketId}</span> ·{' '}
+                      Confirmed {formatBytes(tusTask.progress.confirmedBytes)} / {formatBytes(tusTask.progress.totalBytes)} (
+                      {tusTask.progress.totalBytes > 0
+                        ? Math.round((tusTask.progress.confirmedBytes / tusTask.progress.totalBytes) * 100)
+                        : 100}
+                      %) · Status: <strong>{tusTask.progress.status}</strong>
+                    </div>
+                  </div>
+                  <div className="row-actions">
+                    {tusTask.progress.status === 'uploading' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => tusTask.controller?.abort()}
+                      >
+                        Pause
+                      </button>
+                    )}
+                    {(tusTask.progress.status === 'paused' || tusTask.progress.status === 'error') && me.data && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => {
+                          const ctrl = new AbortController();
+                          setTusTask((prev) =>
+                            prev
+                              ? { ...prev, controller: ctrl, progress: { ...prev.progress, status: 'uploading', error: undefined } }
+                              : null
+                          );
+                          uploadFileResumable({
+                            file: tusTask.file,
+                            bucketId: tusTask.bucketId,
+                            userEmail: me.data!.email,
+                            signal: ctrl.signal,
+                            onProgress: (p) =>
+                              setTusTask((prev) => (prev ? { ...prev, progress: p } : null)),
+                          })
+                            .then((res) => {
+                              setStatus(`Resumable upload resumed & completed (${formatBytes(res.confirmedBytes)}).`);
+                              qc.invalidateQueries({ queryKey: ['objects'] });
+                              qc.invalidateQueries({ queryKey: ['usage'] });
+                            })
+                            .catch((err) => {
+                              if ((err as Error).name !== 'AbortError') {
+                                setStatus(getErrorMessage(err), true);
+                              }
+                            });
+                        }}
+                      >
+                        Resume / Retry
+                      </button>
+                    )}
+                    {tusTask.progress.status !== 'completed' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={async () => {
+                          tusTask.controller?.abort();
+                          if (tusTask.progress.uploadUrl && me.data) {
+                            await abortTusUpload(
+                              tusTask.progress.uploadUrl,
+                              tusCursorKey(me.data.email, tusTask.bucketId, tusTask.file)
+                            ).catch(() => {});
+                          }
+                          setTusTask(null);
+                          setStatus('Resumable upload cancelled.');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    {tusTask.progress.status === 'completed' && (
+                      <button type="button" className="btn btn-sm" onClick={() => setTusTask(null)}>
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="panel">
               {!objects.data?.items.length ? (

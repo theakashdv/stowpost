@@ -16,6 +16,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from core.config import StowpostConfig
 from server.api.s3_routes import router as s3_router
 from server.api.state import HTTP_LATENCY, HTTP_REQUESTS, AppContainer, compute_request_id
+from server.api.tus_routes import router as tus_router
 from server.api.v1_routes import router as v1_router
 from server.api.v2_platform_routes import router as v2_platform_router
 from server.api.v2_storage_routes import router as v2_storage_router
@@ -23,13 +24,14 @@ from server.api.webdav_routes import router as webdav_router
 from server.gateway.routes import router as gateway_router
 
 
-def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = True) -> FastAPI:
+def create_app(config: StowpostConfig | None = None, *, enable_worker: bool | None = None) -> FastAPI:
     container = AppContainer(config)
+    run_worker = container.config.enable_worker if enable_worker is None else enable_worker
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         worker_task = None
-        if enable_worker:
+        if run_worker:
             worker_task = asyncio.create_task(container.worker.run_forever())
         try:
             yield
@@ -45,7 +47,7 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
 
     app = FastAPI(
         title="STOWPOST API",
-        version="2.0.0",
+        version="2.1.0",
         description="Open-source self-hostable storage, media delivery, and static web hosting infrastructure.",
         openapi_url="/v1/openapi.json",
         docs_url="/v1/docs",
@@ -106,6 +108,7 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
         return response
 
     app.include_router(v1_router)
+    app.include_router(tus_router)
     app.include_router(v2_storage_router)
     app.include_router(v2_platform_router)
     app.include_router(s3_router)

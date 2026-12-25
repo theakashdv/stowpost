@@ -18,6 +18,7 @@ from core.metadata.db import Database
 from core.permissions.auth import AuthService, SecretBox
 from core.storage.service import StorageService
 from core.synchronization.engine import SyncEngine
+from core.transfers.tus import TusUploadService
 from providers.factory import ProviderRegistry
 from server.workers.runner import JobWorker
 
@@ -76,6 +77,7 @@ class AppContainer:
         self.gc = LifecycleGarbageCollector(self.config, self.db, self.providers)
         self.backups = BackupService(self.config, self.db, self.providers)
         self.worker = JobWorker(self.config, self.db, self.storage, self.video, self.gc, self.backups)
+        self.tus = TusUploadService(self.config, self.db, self.providers, self.storage, worker=self.worker)
         self.cache = BoundedTTLCache()
         self.gc.cleanup_startup_temps()
 
@@ -84,11 +86,32 @@ class AppContainer:
         self.db.close()
 
 
-def etag_matches(if_none_match: str | None, etag: str) -> bool:
-    if not if_none_match:
+def _strip_etag_token(raw: str) -> str:
+    token = raw.strip()
+    if token.startswith("W/"):
+        token = token[2:].strip()
+    return token.strip('"')
+
+
+def etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
         return False
-    cleaned = if_none_match.strip().strip('"')
-    return cleaned == etag.strip('"') or cleaned == "*"
+    target = _strip_etag_token(etag)
+    for part in header_value.split(","):
+        cleaned = _strip_etag_token(part)
+        if cleaned == "*" or (cleaned and cleaned == target):
+            return True
+    return False
+
+
+def if_range_matches(if_range: str | None, etag: str) -> bool:
+    """Return True if no If-Range header was sent or its entity-tag matches current etag."""
+    if not if_range or not if_range.strip():
+        return True
+    val = if_range.strip()
+    if val.startswith('"') or val.startswith("W/"):
+        return _strip_etag_token(val) == _strip_etag_token(etag)
+    return val.strip('"') == _strip_etag_token(etag)
 
 
 def compute_request_id(seed: str = "") -> str:

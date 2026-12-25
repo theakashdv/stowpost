@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -11,9 +12,13 @@ from fastapi.responses import FileResponse, StreamingResponse
 from core.media.images import IMAGE_PRESETS, ImageTransformRequest
 from core.media.video import RangeNotSatisfiableError, parse_http_range
 from core.permissions.auth import Actor, sha256_hex, verify_password
-from core.storage.base import ObjectNotFoundError, ProviderUnavailableError
+from core.storage.base import (
+    ObjectNotFoundError,
+    ProviderUnavailableError,
+    UnsupportedProviderOperationError,
+)
 from server.api.deps import get_container, optional_actor
-from server.api.state import ACTIVE_TRANSFERS, CACHE_HITS, CACHE_MISSES, AppContainer, etag_matches
+from server.api.state import ACTIVE_TRANSFERS, CACHE_HITS, CACHE_MISSES, AppContainer, etag_matches, if_range_matches
 
 router = APIRouter(tags=["gateway"])
 
@@ -21,6 +26,87 @@ router = APIRouter(tags=["gateway"])
 def safe_content_disposition_filename(name: str) -> str:
     cleaned = re.sub(r'[\r\n"\\]', "_", name.rsplit("/", 1)[-1]).strip()
     return cleaned or "download"
+
+
+async def stream_object_delivery_response(
+    *,
+    c: AppContainer,
+    record: dict[str, object],
+    request: Request,
+    cache_control: str,
+    content_disposition: str | None = None,
+) -> Response:
+    """Serve GET/HEAD object delivery with ETag, If-None-Match (304), If-Range, and HTTP Range (206/416)."""
+    object_id = str(record["id"])
+    size = int(record["size_bytes"])
+    etag = str(record["etag"] or record["sha256"] or object_id)
+    mime = str(record["mime_type"])
+    base_headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "ETag": f'"{etag}"',
+        "Cache-Control": cache_control,
+    }
+    if content_disposition:
+        base_headers["Content-Disposition"] = content_disposition
+
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=base_headers)
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            headers={**base_headers, "Content-Length": str(size), "Content-Type": mime},
+        )
+
+    range_header = request.headers.get("range")
+    if range_header and if_range_matches(request.headers.get("if-range"), etag):
+        try:
+            br = parse_http_range(range_header, size)
+        except RangeNotSatisfiableError:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        try:
+            _, stream = await c.storage.open_object_stream(object_id, str(record["workspace_id"]), byte_range=(br.start, br.end_inclusive))
+        except UnsupportedProviderOperationError as exc:
+            raise HTTPException(status_code=501, detail=str(exc))
+
+        async def _counted_range():
+            ACTIVE_TRANSFERS.inc()
+            try:
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                ACTIVE_TRANSFERS.dec()
+
+        return StreamingResponse(
+            _counted_range(),
+            status_code=206,
+            media_type=mime,
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {br.start}-{br.end_inclusive}/{size}",
+                "Content-Length": str(br.length),
+            },
+        )
+
+    try:
+        _, stream = await c.storage.open_object_stream(object_id, str(record["workspace_id"]))
+    except UnsupportedProviderOperationError as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
+
+    async def _counted_full():
+        ACTIVE_TRANSFERS.inc()
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            ACTIVE_TRANSFERS.dec()
+
+    return StreamingResponse(
+        _counted_full(),
+        status_code=200,
+        media_type=mime,
+        headers={**base_headers, "Content-Length": str(size)},
+    )
 
 
 def _authorize_object_read(
@@ -189,63 +275,12 @@ async def stream_video(
     except ObjectNotFoundError:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    size = int(record["size_bytes"])
-    etag = str(record["etag"])
-    mime = str(record["mime_type"])
-    base_headers = {
-        "Accept-Ranges": "bytes",
-        "ETag": f'"{etag}"',
-        "Cache-Control": "public, max-age=3600" if token is None else "private, max-age=300",
-    }
-
-    if etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=304, headers=base_headers)
-
-    if request.method == "HEAD":
-        return Response(status_code=200, headers={**base_headers, "Content-Length": str(size), "Content-Type": mime})
-
-    range_header = request.headers.get("range")
-    if range_header:
-        try:
-            br = parse_http_range(range_header, size)
-        except RangeNotSatisfiableError:
-            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-        _, stream = await c.storage.open_object_stream(object_id, byte_range=(br.start, br.end_inclusive))
-
-        async def _counted_range():
-            ACTIVE_TRANSFERS.inc()
-            try:
-                async for chunk in stream:
-                    yield chunk
-            finally:
-                ACTIVE_TRANSFERS.dec()
-
-        return StreamingResponse(
-            _counted_range(),
-            status_code=206,
-            media_type=mime,
-            headers={
-                **base_headers,
-                "Content-Range": f"bytes {br.start}-{br.end_inclusive}/{size}",
-                "Content-Length": str(br.length),
-            },
-        )
-
-    _, stream = await c.storage.open_object_stream(object_id)
-
-    async def _counted_full():
-        ACTIVE_TRANSFERS.inc()
-        try:
-            async for chunk in stream:
-                yield chunk
-        finally:
-            ACTIVE_TRANSFERS.dec()
-
-    return StreamingResponse(
-        _counted_full(),
-        status_code=200,
-        media_type=mime,
-        headers={**base_headers, "Content-Length": str(size)},
+    cache_control = "public, max-age=3600" if token is None else "private, max-age=300"
+    return await stream_object_delivery_response(
+        c=c,
+        record=record,
+        request=request,
+        cache_control=cache_control,
     )
 
 
@@ -253,6 +288,7 @@ async def stream_video(
 async def serve_hls_asset(
     object_id: str,
     asset_path: str,
+    request: Request,
     token: str | None = Query(default=None),
     actor: Actor | None = Depends(optional_actor),
     c: AppContainer = Depends(get_container),
@@ -280,7 +316,14 @@ async def serve_hls_asset(
                 else:
                     rewritten.append(line)
             content = "\n".join(rewritten) + "\n"
-        return Response(content=content, media_type="application/vnd.apple.mpegurl")
+        m3u8_etag = hashlib.sha256(content.encode("utf-8")).hexdigest()[:32]
+        hls_headers = {
+            "ETag": f'"{m3u8_etag}"',
+            "Cache-Control": "private, no-cache" if token else "public, max-age=60",
+        }
+        if etag_matches(request.headers.get("if-none-match"), m3u8_etag):
+            return Response(status_code=304, headers=hls_headers)
+        return Response(content=content, media_type="application/vnd.apple.mpegurl", headers=hls_headers)
     return FileResponse(target, media_type="video/mp2t")
 
 
@@ -301,9 +344,11 @@ async def serve_video_poster(
     return FileResponse(poster, media_type="image/jpeg")
 
 
+@router.head("/s/{share_token}")
 @router.get("/s/{share_token}")
 async def resolve_share_link(
     share_token: str,
+    request: Request,
     password: str | None = Query(default=None),
     c: AppContainer = Depends(get_container),
 ):
@@ -317,40 +362,47 @@ async def resolve_share_link(
         raise HTTPException(status_code=404, detail="Share link not found or revoked")
     if row["expires_at"] and row["expires_at"] <= now:
         raise HTTPException(status_code=410, detail="Share link expired")
+    if row["max_downloads"] is not None and int(row["download_count"]) >= int(row["max_downloads"]):
+        raise HTTPException(status_code=410, detail="Share link download limit reached")
     if row["password_hash"]:
         if not password or not verify_password(password, row["password_hash"]):
             raise HTTPException(status_code=401, detail="Password required for share link")
 
-    # Atomic conditional download_count increment to prevent concurrent max_downloads bypass
-    with c.db.transaction() as conn:
-        cur = conn.execute(
-            """
-            UPDATE share_links
-            SET download_count = download_count + 1
-            WHERE id = ? AND revoked_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND (max_downloads IS NULL OR download_count < max_downloads)
-            """,
-            (row["id"], now),
-        )
-        if cur.rowcount != 1:
-            raise HTTPException(status_code=410, detail="Share link expired or download limit reached")
-
     try:
-        record, stream = await c.storage.open_object_stream(row["object_id"], row["workspace_id"])
+        record = c.storage.get_object_record(row["object_id"], row["workspace_id"])
     except ObjectNotFoundError:
         raise HTTPException(status_code=410, detail="Shared object no longer exists or expired")
 
+    etag = str(record["etag"] or record["sha256"] or record["id"])
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": f'"{etag}"', "Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+        )
+
+    if request.method != "HEAD":
+        # Atomic conditional download_count increment only for GET transfers (not HEAD or 304)
+        with c.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE share_links
+                SET download_count = download_count + 1
+                WHERE id = ? AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND (max_downloads IS NULL OR download_count < max_downloads)
+                """,
+                (row["id"], now),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(status_code=410, detail="Share link expired or download limit reached")
+
     filename = safe_content_disposition_filename(str(record["object_key"]))
-    return StreamingResponse(
-        stream,
-        status_code=200,
-        media_type=str(record["mime_type"]),
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "Content-Length": str(record["size_bytes"]),
-            "Cache-Control": "no-store",
-        },
+    return await stream_object_delivery_response(
+        c=c,
+        record=record,
+        request=request,
+        cache_control="no-store",
+        content_disposition=f'inline; filename="{filename}"',
     )
 
 

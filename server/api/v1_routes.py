@@ -18,12 +18,19 @@ from pydantic import BaseModel, Field
 from core.deployments.sites import DeploymentError
 from core.metadata.db import utcnow_iso
 from core.permissions.auth import Actor, hash_password, sha256_hex
-from core.storage.base import ObjectNotFoundError, ProviderUnavailableError, StorageClass
+from core.storage.base import (
+    ObjectNotFoundError,
+    ProviderUnavailableError,
+    StorageClass,
+    VersionConflictError,
+)
+from core.storage.service import normalize_object_key
 from providers.local.provider import LocalStorageProvider
 from providers.s3.provider import S3StorageProvider
 from providers.telegram.provider import TelegramStorageProvider, normalize_phone_number
 from server.api.deps import get_container, require_actor, require_admin, require_scope, require_writer
 from server.api.state import AppContainer
+from server.gateway.routes import stream_object_delivery_response
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -173,7 +180,7 @@ async def health(c: AppContainer = Depends(get_container)):
     db_ok = c.db.integrity_check()
     return {
         "status": "ok" if db_ok else "degraded",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "codename": "FOUNDRY",
         "needs_setup": c.auth.needs_setup(),
         "database": "ok" if db_ok else "error",
@@ -523,6 +530,7 @@ async def upload_object(
     storage_class: str | None = Form(default=None),
     provider_id: str | None = Form(default=None),
     ttl_seconds: int | None = Form(default=None),
+    expected_version_id: str | None = Form(default=None),
     file: UploadFile = File(...),
     actor: Actor = Depends(require_scope("objects:write", write=True)),
     c: AppContainer = Depends(get_container),
@@ -538,12 +546,15 @@ async def upload_object(
             storage_class=storage_class,
             provider_id=provider_id,
             ttl_seconds=ttl_seconds,
+            expected_version_id=expected_version_id,
         )
         c.images.invalidate_object(str(record["id"]))
         _audit(c, actor, "object.upload", "object", str(record["id"]))
         return record
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except VersionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ProviderUnavailableError as exc:
@@ -633,20 +644,29 @@ async def get_object_meta(object_id: str, actor: Actor = Depends(require_scope("
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@router.head("/objects/{object_id}/download")
+@router.head("/downloads/{object_id}")
 @router.get("/objects/{object_id}/download")
 @router.get("/downloads/{object_id}")
-async def download_object(object_id: str, actor: Actor = Depends(require_scope("objects:read")), c: AppContainer = Depends(get_container)):
+async def download_object(
+    object_id: str,
+    request: Request,
+    actor: Actor = Depends(require_scope("objects:read")),
+    c: AppContainer = Depends(get_container),
+):
     try:
-        record, stream = await c.storage.open_object_stream(object_id, actor.workspace_id)
+        record = c.storage.get_object_record(object_id, actor.workspace_id)
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ProviderUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     filename = _safe_filename(str(record["object_key"]))
-    return StreamingResponse(
-        stream,
-        media_type=str(record["mime_type"]),
-        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Content-Length": str(record["size_bytes"])},
+    return await stream_object_delivery_response(
+        c=c,
+        record=record,
+        request=request,
+        cache_control="private, max-age=60",
+        content_disposition=f'attachment; filename="{filename}"',
     )
 
 
@@ -735,6 +755,10 @@ async def restore_object(object_id: str, actor: Actor = Depends(require_scope("o
 
 @router.post("/uploads/multipart")
 async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)):
+    try:
+        norm_key = normalize_object_key(body.object_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     with c.db.read() as conn:
         bucket = conn.execute(
             "SELECT * FROM buckets WHERE id = ? AND workspace_id = ?", (body.bucket_id, actor.workspace_id)
@@ -742,7 +766,7 @@ async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(requ
         if not bucket:
             raise HTTPException(status_code=404, detail="Bucket not found")
     provider = c.providers.get_provider(bucket["default_provider_id"], actor.workspace_id)
-    up_id = await provider.initiate_multipart_upload(body.object_key)
+    up_id = await provider.initiate_multipart_upload(norm_key)
     now = utcnow_iso()
     exp = (datetime.now(timezone.utc) + timedelta(seconds=c.config.ttl_incomplete_upload_sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     with c.db.transaction() as conn:
@@ -751,9 +775,9 @@ async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(requ
             INSERT INTO multipart_uploads (id, workspace_id, bucket_id, provider_id, object_key, mime_type, storage_class, provider_upload_id, status, expires_at, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'initiated', ?, ?, ?)
             """,
-            (up_id, actor.workspace_id, body.bucket_id, bucket["default_provider_id"], body.object_key, body.mime_type, bucket["storage_class"], up_id, exp, now, now),
+            (up_id, actor.workspace_id, body.bucket_id, bucket["default_provider_id"], norm_key, body.mime_type, bucket["storage_class"], up_id, exp, now, now),
         )
-    return {"upload_id": up_id, "bucket_id": body.bucket_id, "object_key": body.object_key, "expires_at": exp}
+    return {"upload_id": up_id, "bucket_id": body.bucket_id, "object_key": norm_key, "expires_at": exp}
 
 
 @router.put("/uploads/multipart/{upload_id}/parts/{part_number}")
@@ -834,6 +858,7 @@ async def abort_multipart(upload_id: str, actor: Actor = Depends(require_scope("
     await provider.abort_multipart_upload(up["object_key"], upload_id)
     with c.db.transaction() as conn:
         conn.execute("UPDATE multipart_uploads SET status = 'aborted', updated_at = ? WHERE id = ?", (utcnow_iso(), upload_id))
+        conn.execute("DELETE FROM multipart_parts WHERE upload_id = ?", (upload_id,))
     return {"status": "aborted", "upload_id": upload_id}
 
 

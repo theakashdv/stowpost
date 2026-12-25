@@ -16,6 +16,7 @@ from core.storage.base import (
     ProviderUnavailableError,
     StorageClass,
     UnsupportedProviderOperationError,
+    VersionConflictError,
 )
 from providers.factory import ProviderRegistry
 
@@ -120,18 +121,44 @@ class StorageService:
             "created_at": now,
         }
 
-    def _check_quota(self, conn, workspace_id: str, bucket_row, delta_bytes: int) -> None:
+    def _check_quota(
+        self,
+        conn,
+        workspace_id: str,
+        bucket_row,
+        delta_bytes: int,
+        *,
+        exclude_reserved_bytes: int = 0,
+    ) -> None:
+        reserved_ws_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(reserved_bytes), 0) AS total
+            FROM tus_uploads
+            WHERE workspace_id = ? AND status IN ('created', 'uploading', 'finalizing')
+            """,
+            (workspace_id,),
+        ).fetchone()
+        active_ws_reserved = max(0, int(reserved_ws_row["total"]) - max(0, int(exclude_reserved_bytes)))
+        ws = conn.execute("SELECT quota_bytes, used_bytes FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+        if ws and ws["used_bytes"] + active_ws_reserved + delta_bytes > ws["quota_bytes"]:
+            raise ValueError("Workspace storage quota exceeded")
         if delta_bytes <= 0:
             return
-        ws = conn.execute("SELECT quota_bytes, used_bytes FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
-        if ws and ws["used_bytes"] + delta_bytes > ws["quota_bytes"]:
-            raise ValueError("Workspace storage quota exceeded")
         if bucket_row["quota_bytes"] is not None:
             b_used = conn.execute(
                 "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM objects WHERE bucket_id = ? AND is_deleted = 0",
                 (bucket_row["id"],),
             ).fetchone()["total"]
-            if b_used + delta_bytes > bucket_row["quota_bytes"]:
+            reserved_b_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(reserved_bytes), 0) AS total
+                FROM tus_uploads
+                WHERE bucket_id = ? AND status IN ('created', 'uploading', 'finalizing')
+                """,
+                (bucket_row["id"],),
+            ).fetchone()
+            active_b_reserved = max(0, int(reserved_b_row["total"]) - max(0, int(exclude_reserved_bytes)))
+            if b_used + active_b_reserved + delta_bytes > bucket_row["quota_bytes"]:
                 raise ValueError("Bucket storage quota exceeded")
 
     async def put_object(
@@ -148,6 +175,9 @@ class StorageService:
         temp_category: str | None = None,
         metadata: dict[str, object] | None = None,
         deduplicate: bool = True,
+        expected_version_id: str | None = None,
+        release_tus_upload_id: str | None = None,
+        release_reserved_bytes: int = 0,
     ) -> dict[str, object]:
         norm_key = normalize_object_key(object_key)
         with self.db.read() as conn:
@@ -156,6 +186,13 @@ class StorageService:
             ).fetchone()
             if not bucket:
                 raise ObjectNotFoundError("Bucket not found")
+            if expected_version_id is not None:
+                cur_obj = conn.execute(
+                    "SELECT current_version_id, is_deleted FROM objects WHERE bucket_id = ? AND object_key = ?",
+                    (bucket_id, norm_key),
+                ).fetchone()
+                if cur_obj and not cur_obj["is_deleted"] and cur_obj["current_version_id"] != expected_version_id:
+                    raise VersionConflictError("Concurrent replacement detected: expected_version_id mismatch")
 
         chosen_class = storage_class or bucket["storage_class"]
         StorageClass(chosen_class)
@@ -187,13 +224,23 @@ class StorageService:
         try:
             with self.db.transaction() as conn:
                 existing = conn.execute(
-                    "SELECT id, size_bytes, is_deleted FROM objects WHERE bucket_id = ? AND object_key = ?",
+                    "SELECT id, current_version_id, size_bytes, is_deleted FROM objects WHERE bucket_id = ? AND object_key = ?",
                     (bucket_id, norm_key),
                 ).fetchone()
 
+                if expected_version_id is not None and existing and not existing["is_deleted"]:
+                    if existing["current_version_id"] != expected_version_id:
+                        raise VersionConflictError("Concurrent replacement detected: expected_version_id mismatch")
+
                 prev_active_size = int(existing["size_bytes"]) if (existing and not existing["is_deleted"]) else 0
                 delta = meta.size_bytes - prev_active_size
-                self._check_quota(conn, workspace_id, bucket, delta)
+                self._check_quota(
+                    conn,
+                    workspace_id,
+                    bucket,
+                    delta,
+                    exclude_reserved_bytes=release_reserved_bytes,
+                )
 
                 # Tenant-scoped content-addressed deduplication (never crosses workspace_id)
                 if deduplicate and meta.sha256 and meta.size_bytes > 0:
@@ -315,6 +362,16 @@ class StorageService:
                         """,
                         (str(uuid.uuid4()), workspace_id, object_id, temp_category or "temporary_upload", ttl_seconds, expires_at, now),
                     )
+                if release_tus_upload_id:
+                    conn.execute(
+                        """
+                        UPDATE tus_uploads
+                        SET status = 'completed', reserved_bytes = 0,
+                            finalized_object_id = ?, finalized_version_id = ?, finalized_sha256 = ?, updated_at = ?
+                        WHERE id = ? AND workspace_id = ?
+                        """,
+                        (object_id, version_id, meta.sha256 or "", now, release_tus_upload_id, workspace_id),
+                    )
         except Exception:
             await provider.delete_object(physical_key)
             raise
@@ -351,7 +408,7 @@ class StorageService:
         record = self.get_object_record(object_id, workspace_id)
         for loc in record["locations"]:
             try:
-                provider = self.providers.get_provider(loc["provider_id"])
+                provider = self.providers.get_provider(loc["provider_id"], workspace_id=str(record["workspace_id"]))
                 if byte_range is not None:
                     if not provider.capabilities.supports_range_read:
                         raise UnsupportedProviderOperationError("Provider does not support range reads")

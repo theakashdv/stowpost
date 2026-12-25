@@ -29,6 +29,10 @@ class ObjectNotFoundError(StorageError):
     """Raised when a physical object does not exist on the target provider."""
 
 
+class VersionConflictError(StorageError):
+    """Raised when an expected_version_id precondition fails during replacement."""
+
+
 class ProviderUnavailableError(StorageError):
     """Raised when the provider backend is offline or unreachable."""
 

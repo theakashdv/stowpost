@@ -78,7 +78,7 @@ def run_doctor(url: str, api_key: str | None) -> dict[str, object]:
         findings.append(f"Server unreachable at {url}: {exc}")
 
     return {
-        "version": "2.0.0",
+        "version": "2.1.0",
         "server_url": url,
         "server_status": server_status,
         "server_health": server_health,

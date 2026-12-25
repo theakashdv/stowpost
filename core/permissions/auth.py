@@ -127,6 +127,7 @@ class AuthService:
         password: str,
         role: str = "admin",
         workspace_name: str = "Default Workspace",
+        workspace_id: str | None = None,
         quota_bytes: int = 100 * 1024 * 1024 * 1024,
         local_storage_root: Path | None = None,
     ) -> dict[str, object]:
@@ -136,7 +137,7 @@ class AuthService:
         pw_hash = hash_password(password)
         now = utcnow_iso()
         user_id = str(uuid.uuid4())
-        ws_id = str(uuid.uuid4())
+        ws_id = workspace_id or str(uuid.uuid4())
         ws_slug = f"ws-{uuid.uuid4().hex[:8]}"
 
         with self.db.transaction() as conn:
@@ -151,20 +152,33 @@ class AuthService:
                 """,
                 (user_id, normalized_email, display_name.strip() or normalized_email, pw_hash, role, now, now),
             )
-            conn.execute(
-                """
-                INSERT INTO workspaces (id, slug, name, quota_bytes, used_bytes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 0, ?, ?)
-                """,
-                (ws_id, ws_slug, workspace_name.strip() or "Default Workspace", quota_bytes, now, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
-                VALUES (?, ?, 'owner', ?)
-                """,
-                (ws_id, user_id, now),
-            )
+            if workspace_id is not None:
+                ws_exists = conn.execute("SELECT id FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+                if not ws_exists:
+                    raise ValueError(f"Workspace {workspace_id} not found")
+                member_role = "admin" if role == "admin" else ("viewer" if role == "viewer" else "editor")
+                conn.execute(
+                    """
+                    INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (ws_id, user_id, member_role, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO workspaces (id, slug, name, quota_bytes, used_bytes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (ws_id, ws_slug, workspace_name.strip() or "Default Workspace", quota_bytes, now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+                    VALUES (?, ?, 'owner', ?)
+                    """,
+                    (ws_id, user_id, now),
+                )
             if local_storage_root is not None:
                 from core.storage.base import ProviderCapabilities
                 from providers.local.provider import LocalStorageProvider

@@ -194,4 +194,4 @@ actions:
 
         # Local doctor diagnostic check
         doc_report = run_doctor("http://127.0.0.1:1", None)
-        assert doc_report["version"] == "2.0.0"
+        assert doc_report["version"] == "2.1.0"

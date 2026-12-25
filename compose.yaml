@@ -11,6 +11,7 @@ services:
       STOWPOST_HOST: 0.0.0.0
       STOWPOST_PORT: 8080
       STOWPOST_DATA_DIR: /data/stowpost
+      STOWPOST_ENABLE_WORKER: "false"
     volumes:
       - stowpost_data:/data/stowpost
     restart: unless-stopped
