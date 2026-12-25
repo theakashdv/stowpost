@@ -17,6 +17,8 @@ from core.config import StowpostConfig
 from server.api.s3_routes import router as s3_router
 from server.api.state import HTTP_LATENCY, HTTP_REQUESTS, AppContainer, compute_request_id
 from server.api.v1_routes import router as v1_router
+from server.api.v2_platform_routes import router as v2_platform_router
+from server.api.v2_storage_routes import router as v2_storage_router
 from server.api.webdav_routes import router as webdav_router
 from server.gateway.routes import router as gateway_router
 
@@ -43,7 +45,7 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
 
     app = FastAPI(
         title="STOWPOST API",
-        version="0.1.0",
+        version="2.0.0",
         description="Open-source self-hostable storage, media delivery, and static web hosting infrastructure.",
         openapi_url="/v1/openapi.json",
         docs_url="/v1/docs",
@@ -67,16 +69,11 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
         # Host-based static site routing for custom domains or <slug>.sites.<base_domain>
         host_header = request.headers.get("host", "").split(":")[0].lower()
         sites_suffix = "." + container.config.sites_base_domain.split(":")[0].lower()
+        base_host = container.config.base_domain.split(":")[0].lower()
         if (
             host_header
-            and not request.url.path.startswith(("/v1", "/s3", "/dav", "/images", "/videos", "/s/", "/metrics", "/sites/"))
-            and (
-                host_header.endswith(sites_suffix)
-                or (
-                    host_header not in ("localhost", "127.0.0.1", container.config.base_domain.split(":")[0].lower())
-                    and container.db.read()
-                )
-            )
+            and not request.url.path.startswith(("/v1", "/s3", "/dav", "/images", "/i/", "/videos", "/s/", "/metrics", "/sites/"))
+            and (host_header.endswith(sites_suffix) or host_header not in ("localhost", "127.0.0.1", base_host))
         ):
             try:
                 if host_header.endswith(sites_suffix):
@@ -93,8 +90,12 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
                 for k, v in custom_headers.items():
                     resp.headers[str(k)] = str(v)
                 return resp
-            except Exception:
-                pass
+            except (FileNotFoundError, Exception) as exc:
+                from core.deployments.sites import DeploymentError
+                import logging
+
+                if not isinstance(exc, (FileNotFoundError, DeploymentError)):
+                    logging.getLogger("stowpost.gateway").exception("Unexpected error in host-based site router")
 
         response = await call_next(request)
         elapsed = time.perf_counter() - started
@@ -105,6 +106,8 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool = Tr
         return response
 
     app.include_router(v1_router)
+    app.include_router(v2_storage_router)
+    app.include_router(v2_platform_router)
     app.include_router(s3_router)
     app.include_router(webdav_router)
     app.include_router(gateway_router)

@@ -1,9 +1,10 @@
-"""Durable background worker queue with exponential backoff, jitter, and dead-letter handling."""
+"""Durable background worker queue with crash recovery, exponential backoff, and dead-letter handling."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import tempfile
 import uuid
@@ -19,9 +20,11 @@ from core.permissions.auth import SecretBox
 from core.storage.service import StorageService
 from providers.factory import ProviderRegistry
 
+logger = logging.getLogger("stowpost.worker")
+
 
 class JobWorker:
-    """Executes queued media, GC, backup, and sync jobs reliably."""
+    """Executes queued media, GC, backup, sync, and lifecycle jobs reliably."""
 
     def __init__(
         self,
@@ -39,6 +42,16 @@ class JobWorker:
         self.gc = gc
         self.backups = backups
         self._stop = asyncio.Event()
+        self.recover_interrupted_jobs()
+
+    def recover_interrupted_jobs(self) -> int:
+        now = utcnow_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE processing_jobs SET status = 'queued', run_after = ?, updated_at = ? WHERE status = 'running'",
+                (now, now),
+            )
+            return cur.rowcount
 
     def enqueue(self, workspace_id: str, job_type: str, payload: dict[str, object], max_attempts: int = 3) -> str:
         jid = str(uuid.uuid4())
@@ -105,6 +118,7 @@ class JobWorker:
                     (json.dumps(result), utcnow_iso(), job["id"]),
                 )
         except Exception as exc:
+            logger.exception("Worker job %s (%s) failed", job["id"], job["job_type"])
             attempts = int(job["attempts"]) + 1
             max_attempts = int(job["max_attempts"])
             if attempts >= max_attempts:
@@ -125,12 +139,18 @@ class JobWorker:
 
     async def run_forever(self) -> None:
         while not self._stop.is_set():
-            did_work = await self.process_one()
-            if not did_work:
-                try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=self.config.worker_poll_interval_sec)
-                except asyncio.TimeoutError:
-                    await self.gc.collect_expired()
+            try:
+                did_work = await self.process_one()
+                if not did_work:
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=self.config.worker_poll_interval_sec)
+                    except asyncio.TimeoutError:
+                        await self.gc.collect_expired()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled exception in background worker loop; continuing after backoff")
+                await asyncio.sleep(1.0)
 
     def stop(self) -> None:
         self._stop.set()

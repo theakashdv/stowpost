@@ -108,13 +108,8 @@ class SiteService:
         deployment_id = str(uuid.uuid4())
         now = utcnow_iso()
 
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM deployments WHERE site_id = ?", (site_id,)
-            ).fetchone()
-            next_version = int(row["max_v"]) + 1
-
-        dest_dir = (self.sites_root / site["slug"] / f"v{next_version}_{deployment_id[:8]}").resolve()
+        # Use unique deployment directory before transactional version assignment
+        dest_dir = (self.sites_root / site["slug"] / f"rel_{deployment_id[:12]}").resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
         tmp_zip = dest_dir.parent / f".upload-{deployment_id}.zip"
         tmp_zip.write_bytes(zip_bytes)
@@ -126,7 +121,6 @@ class SiteService:
         try:
             with zipfile.ZipFile(tmp_zip, "r") as zf:
                 infos = zf.infolist()
-                # Detect single top-level directory wrapper (common in GitHub/build archives)
                 non_dir_names = [i.filename for i in infos if not i.is_dir()]
                 strip_prefix = ""
                 if non_dir_names and all("/" in n for n in non_dir_names):
@@ -137,7 +131,6 @@ class SiteService:
                 for info in infos:
                     if info.is_dir():
                         continue
-                    # Reject symlinks (external_attr Unix mode)
                     mode = (info.external_attr >> 16) & 0o170000
                     if mode == stat.S_IFLNK:
                         raise DeploymentError(f"Symlinks are forbidden in site deployments: {info.filename}")
@@ -176,23 +169,31 @@ class SiteService:
         checksum = tree_hash.hexdigest()
         log_text = f"Extracted {file_count} files ({total_bytes} bytes), checksum={checksum}"
 
-        with self.db.transaction() as conn:
-            conn.execute(
-                "UPDATE deployments SET status = 'ready' WHERE site_id = ? AND status = 'active'",
-                (site_id,),
-            )
-            conn.execute(
-                """
-                INSERT INTO deployments
-                (id, site_id, version_number, source_type, status, storage_dir, file_count, total_bytes, checksum, build_log, is_immutable, created_at)
-                VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 1, ?)
-                """,
-                (deployment_id, site_id, next_version, source_type, str(dest_dir), file_count, total_bytes, checksum, log_text, now),
-            )
-            conn.execute(
-                "UPDATE sites SET active_deployment_id = ?, updated_at = ? WHERE id = ?",
-                (deployment_id, now, site_id),
-            )
+        try:
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM deployments WHERE site_id = ?", (site_id,)
+                ).fetchone()
+                next_version = int(row["max_v"]) + 1
+                conn.execute(
+                    "UPDATE deployments SET status = 'ready' WHERE site_id = ? AND status = 'active'",
+                    (site_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO deployments
+                    (id, site_id, version_number, source_type, status, storage_dir, file_count, total_bytes, checksum, build_log, is_immutable, created_at)
+                    VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (deployment_id, site_id, next_version, source_type, str(dest_dir), file_count, total_bytes, checksum, log_text, now),
+                )
+                conn.execute(
+                    "UPDATE sites SET active_deployment_id = ?, updated_at = ? WHERE id = ?",
+                    (deployment_id, now, site_id),
+                )
+        except Exception:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise
 
         return self.get_deployment(deployment_id)
 
@@ -251,6 +252,26 @@ class SiteService:
             "created_at": now,
         }
 
+    def verify_domain(self, *, workspace_id: str, domain_id: str, supplied_token: str | None = None) -> dict[str, object]:
+        now = utcnow_iso()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM domains WHERE id = ? AND workspace_id = ?", (domain_id, workspace_id)
+            ).fetchone()
+            if not row:
+                raise DeploymentError("Domain not found")
+            if supplied_token is not None and not secrets.compare_digest(supplied_token.strip(), row["verification_token"]):
+                raise DeploymentError("Domain verification token mismatch")
+            if supplied_token is None:
+                raise DeploymentError(
+                    f"Add TXT record at _stowpost.{row['hostname']} with value '{row['verification_token']}' and supply token or DNS check"
+                )
+            conn.execute(
+                "UPDATE domains SET is_verified = 1, verified_at = ? WHERE id = ? AND workspace_id = ?",
+                (now, domain_id, workspace_id),
+            )
+        return {"id": domain_id, "hostname": row["hostname"], "is_verified": True, "verified_at": now}
+
     def resolve_site_file(self, slug_or_host: str, req_path: str, by_host: bool = False) -> tuple[Path, str, dict[str, str], int]:
         with self.db.read() as conn:
             if by_host:
@@ -258,7 +279,7 @@ class SiteService:
                     """
                     SELECT s.* FROM sites s
                     JOIN domains d ON d.site_id = s.id
-                    WHERE d.hostname = ?
+                    WHERE d.hostname = ? AND d.is_verified = 1
                     """,
                     (slug_or_host.lower().split(":")[0],),
                 ).fetchone()

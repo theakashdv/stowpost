@@ -1,12 +1,13 @@
-"""Core logical object, bucket, versioning, migration, and integrity service."""
+"""Core logical object, bucket, versioning, streaming migration, quota, and tenant-scoped deduplication service."""
 
 from __future__ import annotations
 
 import json
 import mimetypes
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import AsyncIterator, BinaryIO
+from typing import BinaryIO
 
 from core.config import StowpostConfig
 from core.metadata.db import Database, utcnow_iso
@@ -30,7 +31,7 @@ def normalize_object_key(key: str) -> str:
 
 
 class StorageService:
-    """Manages buckets, logical objects, versions, replicas, temporary TTLs, and provider migration."""
+    """Manages buckets, logical objects, versions, replicas, tenant-scoped dedup, and provider migration."""
 
     def __init__(self, config: StowpostConfig, db: Database, providers: ProviderRegistry) -> None:
         self.config = config
@@ -119,16 +120,18 @@ class StorageService:
             "created_at": now,
         }
 
-    def _check_quota(self, conn, workspace_id: str, bucket_row, incoming_size: int) -> None:
+    def _check_quota(self, conn, workspace_id: str, bucket_row, delta_bytes: int) -> None:
+        if delta_bytes <= 0:
+            return
         ws = conn.execute("SELECT quota_bytes, used_bytes FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
-        if ws and ws["used_bytes"] + incoming_size > ws["quota_bytes"]:
+        if ws and ws["used_bytes"] + delta_bytes > ws["quota_bytes"]:
             raise ValueError("Workspace storage quota exceeded")
         if bucket_row["quota_bytes"] is not None:
             b_used = conn.execute(
                 "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM objects WHERE bucket_id = ? AND is_deleted = 0",
                 (bucket_row["id"],),
             ).fetchone()["total"]
-            if b_used + incoming_size > bucket_row["quota_bytes"]:
+            if b_used + delta_bytes > bucket_row["quota_bytes"]:
                 raise ValueError("Bucket storage quota exceeded")
 
     async def put_object(
@@ -144,6 +147,7 @@ class StorageService:
         ttl_seconds: int | None = None,
         temp_category: str | None = None,
         metadata: dict[str, object] | None = None,
+        deduplicate: bool = True,
     ) -> dict[str, object]:
         norm_key = normalize_object_key(object_key)
         with self.db.read() as conn:
@@ -177,13 +181,41 @@ class StorageService:
             else None
         )
 
+        duplicate_blob_cleanup = False
+        final_physical_key = physical_key
+
         try:
             with self.db.transaction() as conn:
-                self._check_quota(conn, workspace_id, bucket, meta.size_bytes)
                 existing = conn.execute(
-                    "SELECT id, size_bytes FROM objects WHERE bucket_id = ? AND object_key = ?",
+                    "SELECT id, size_bytes, is_deleted FROM objects WHERE bucket_id = ? AND object_key = ?",
                     (bucket_id, norm_key),
                 ).fetchone()
+
+                prev_active_size = int(existing["size_bytes"]) if (existing and not existing["is_deleted"]) else 0
+                delta = meta.size_bytes - prev_active_size
+                self._check_quota(conn, workspace_id, bucket, delta)
+
+                # Tenant-scoped content-addressed deduplication (never crosses workspace_id)
+                if deduplicate and meta.sha256 and meta.size_bytes > 0:
+                    blob = conn.execute(
+                        "SELECT id, physical_key FROM content_blobs WHERE workspace_id = ? AND provider_id = ? AND sha256 = ?",
+                        (workspace_id, chosen_provider_id, meta.sha256),
+                    ).fetchone()
+                    if blob:
+                        final_physical_key = blob["physical_key"]
+                        conn.execute(
+                            "UPDATE content_blobs SET ref_count = ref_count + 1 WHERE id = ?",
+                            (blob["id"],),
+                        )
+                        duplicate_blob_cleanup = True
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO content_blobs (id, workspace_id, provider_id, sha256, physical_key, size_bytes, ref_count, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                            """,
+                            (str(uuid.uuid4()), workspace_id, chosen_provider_id, meta.sha256, physical_key, meta.size_bytes, now),
+                        )
 
                 if existing:
                     object_id = existing["id"]
@@ -213,10 +245,14 @@ class StorageService:
                             object_id,
                         ),
                     )
-                    delta = meta.size_bytes - int(existing["size_bytes"])
                     conn.execute(
                         "UPDATE workspaces SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?",
                         (delta, now, workspace_id),
+                    )
+                    conn.execute("DELETE FROM objects_fts WHERE object_id = ?", (object_id,))
+                    conn.execute(
+                        "INSERT INTO objects_fts (object_id, bucket_id, object_key, mime_type) VALUES (?, ?, ?, ?)",
+                        (object_id, bucket_id, norm_key, guessed_mime),
                     )
                 else:
                     version_num = 1
@@ -267,7 +303,7 @@ class StorageService:
                     (id, object_id, version_id, provider_id, physical_key, replica_role, status, size_bytes, sha256, verified_at, created_at)
                     VALUES (?, ?, ?, ?, ?, 'primary', 'active', ?, ?, ?, ?)
                     """,
-                    (str(uuid.uuid4()), object_id, version_id, chosen_provider_id, physical_key, meta.size_bytes, meta.sha256 or "", now, now),
+                    (str(uuid.uuid4()), object_id, version_id, chosen_provider_id, final_physical_key, meta.size_bytes, meta.sha256 or "", now, now),
                 )
 
                 if expires_at is not None:
@@ -282,6 +318,9 @@ class StorageService:
         except Exception:
             await provider.delete_object(physical_key)
             raise
+
+        if duplicate_blob_cleanup and final_physical_key != physical_key:
+            await provider.delete_object(physical_key)
 
         return self.get_object_record(object_id, workspace_id)
 
@@ -308,7 +347,7 @@ class StorageService:
 
     async def open_object_stream(
         self, object_id: str, workspace_id: str | None = None, byte_range: tuple[int, int] | None = None
-    ) -> tuple[dict[str, object], AsyncIterator[bytes]]:
+    ):
         record = self.get_object_record(object_id, workspace_id)
         for loc in record["locations"]:
             try:
@@ -336,24 +375,38 @@ class StorageService:
 
         src_provider = self.providers.get_provider(src_loc["provider_id"], workspace_id)
         dst_provider = self.providers.get_provider(target_provider_id, workspace_id)
+        new_physical_key = f"{record['bucket_id'][:8]}/{object_id[:12]}/{record['current_version_id'][:8]}.blob"
 
         stream = await src_provider.get_object(src_loc["physical_key"])
-        chunks = bytearray()
-        async for chunk in stream:
-            chunks.extend(chunk)
-        new_physical_key = f"{record['bucket_id'][:8]}/{object_id[:12]}/{record['current_version_id'][:8]}.blob"
-        dst_meta = await dst_provider.put_object(new_physical_key, bytes(chunks))
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stage:
+            async for chunk in stream:
+                stage.write(chunk)
+            stage.seek(0)
+            dst_meta = await dst_provider.put_object(new_physical_key, stage)
+
         if record["sha256"] and dst_meta.sha256 and dst_meta.sha256 != record["sha256"]:
             await dst_provider.delete_object(new_physical_key)
             raise ValueError("Integrity check failed during provider migration")
 
         now = utcnow_iso()
+        should_delete_src = False
         with self.db.transaction() as conn:
             if not keep_source:
-                conn.execute(
-                    "UPDATE object_locations SET status = 'stale' WHERE id = ?",
-                    (src_loc["id"],),
-                )
+                conn.execute("UPDATE object_locations SET status = 'stale' WHERE id = ?", (src_loc["id"],))
+                # Decrement content_blobs ref_count before physically deleting source blob
+                blob = conn.execute(
+                    "SELECT id, ref_count FROM content_blobs WHERE workspace_id = ? AND provider_id = ? AND physical_key = ?",
+                    (workspace_id, src_loc["provider_id"], src_loc["physical_key"]),
+                ).fetchone()
+                if blob:
+                    if blob["ref_count"] <= 1:
+                        conn.execute("DELETE FROM content_blobs WHERE id = ?", (blob["id"],))
+                        should_delete_src = True
+                    else:
+                        conn.execute("UPDATE content_blobs SET ref_count = ref_count - 1 WHERE id = ?", (blob["id"],))
+                else:
+                    should_delete_src = True
+
             conn.execute(
                 """
                 INSERT INTO object_locations
@@ -373,7 +426,7 @@ class StorageService:
                     now,
                 ),
             )
-        if not keep_source:
+        if should_delete_src:
             await src_provider.delete_object(src_loc["physical_key"])
         return self.get_object_record(object_id, workspace_id)
 
@@ -399,11 +452,13 @@ class StorageService:
         now = utcnow_iso()
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT id, size_bytes, is_deleted FROM objects WHERE id = ? AND workspace_id = ?",
+                "SELECT id, bucket_id, size_bytes, is_deleted FROM objects WHERE id = ? AND workspace_id = ?",
                 (object_id, workspace_id),
             ).fetchone()
             if not row or not row["is_deleted"]:
                 raise ObjectNotFoundError("Deleted object not found")
+            bucket = conn.execute("SELECT * FROM buckets WHERE id = ?", (row["bucket_id"],)).fetchone()
+            self._check_quota(conn, workspace_id, bucket, int(row["size_bytes"]))
             conn.execute(
                 "UPDATE objects SET is_deleted = 0, availability_state = 'available', deleted_at = NULL, updated_at = ? WHERE id = ?",
                 (now, object_id),
@@ -413,3 +468,17 @@ class StorageService:
                 (row["size_bytes"], now, workspace_id),
             )
         return self.get_object_record(object_id, workspace_id)
+
+    def reconcile_quota(self, workspace_id: str) -> dict[str, int]:
+        now = utcnow_iso()
+        with self.db.transaction() as conn:
+            actual = conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM objects WHERE workspace_id = ? AND is_deleted = 0 AND (expires_at IS NULL OR expires_at > ?)",
+                (workspace_id, now),
+            ).fetchone()["total"]
+            prev = conn.execute("SELECT used_bytes FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()["used_bytes"]
+            conn.execute(
+                "UPDATE workspaces SET used_bytes = ?, updated_at = ? WHERE id = ?",
+                (actual, now, workspace_id),
+            )
+        return {"previous_used_bytes": int(prev), "used_bytes": int(actual), "reconciled_used_bytes": int(actual)}

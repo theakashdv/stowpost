@@ -47,6 +47,24 @@ export class StowpostClient {
     return res.json() as Promise<{ items: Array<Record<string, unknown>> }>;
   }
 
+  async search(query: string): Promise<{ items: Array<Record<string, unknown>> }> {
+    const res = await fetch(`${this.baseUrl}/v1/search?q=${encodeURIComponent(query)}`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error(`Search failed: ${res.status}`);
+    return res.json() as Promise<{ items: Array<Record<string, unknown>> }>;
+  }
+
+  async signedUrl(objectId: string, expiresInSeconds = 900): Promise<Record<string, unknown>> {
+    const res = await fetch(`${this.baseUrl}/v1/objects/${encodeURIComponent(objectId)}/signed-url`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ expires_in_seconds: expiresInSeconds }),
+    });
+    if (!res.ok) throw new Error(`Signed URL failed: ${res.status}`);
+    return res.json() as Promise<Record<string, unknown>>;
+  }
+
   async deleteObject(objectId: string): Promise<void> {
     const res = await fetch(`${this.baseUrl}/v1/objects/${encodeURIComponent(objectId)}`, {
       method: 'DELETE',

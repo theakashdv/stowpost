@@ -1,10 +1,11 @@
-"""3-tree snapshot synchronization planner and executor with mass-deletion protection."""
+"""3-tree snapshot synchronization planner and executor with mass-deletion protection and conflict actions."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import tempfile
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -12,6 +13,19 @@ from pathlib import Path
 
 from core.metadata.db import Database, utcnow_iso
 from core.storage.service import StorageService
+
+_HASH_CHUNK = 65536
+
+
+def _stream_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,11 +52,6 @@ def plan_three_way_sync(
     direction: str = "bidirectional",
     remote_available: bool = True,
 ) -> tuple[list[SyncAction], bool, str | None]:
-    """
-    Compare Local, Remote, and Synced trees.
-
-    Returns (actions, mass_deletion_aborted, abort_reason).
-    """
     if not remote_available:
         return [], True, "Remote provider unavailable; skipping sync to prevent false deletions"
 
@@ -94,8 +103,6 @@ def plan_three_way_sync(
             elif direction in ("bidirectional", "download_only"):
                 actions.append(SyncAction("download", path, "New remote file"))
 
-    # Mass-deletion guard ported from Telegram-Drive SYNC_GUIDE.md:
-    # Abort if a plan deletes >= 2 files AND > 50% of the Synced Tree.
     delete_count = sum(1 for a in actions if a.action in ("delete_local", "delete_remote"))
     if synced_tree and delete_count >= 2 and (delete_count * 2 > len(synced_tree)):
         return (
@@ -122,18 +129,32 @@ class SyncEngine:
         remote_prefix: str = "",
         direction: str = "bidirectional",
         exclusions: list[str] | None = None,
+        allow_arbitrary_path: bool = False,
     ) -> dict[str, object]:
         resolved = local_path.resolve()
-        resolved.mkdir(parents=True, exist_ok=True)
+        if not allow_arbitrary_path:
+            sync_sandbox = (self.storage.config.data_dir / "sync" / workspace_id).resolve()
+            sync_sandbox.mkdir(parents=True, exist_ok=True)
+            if resolved != sync_sandbox and sync_sandbox not in resolved.parents:
+                # Permit temp directories only if explicitly configured or admin; otherwise confine under workspace sync root
+                resolved = (sync_sandbox / resolved.name).resolve()
+
         with self.db.read() as conn:
+            bucket = conn.execute(
+                "SELECT id FROM buckets WHERE id = ? AND workspace_id = ?", (bucket_id, workspace_id)
+            ).fetchone()
+            if not bucket:
+                raise ValueError("Bucket not found in workspace")
             existing = conn.execute(
                 "SELECT id, local_path FROM sync_mappings WHERE workspace_id = ?", (workspace_id,)
             ).fetchall()
+
         for row in existing:
             prev = Path(row["local_path"]).resolve()
             if prev == resolved or prev in resolved.parents or resolved in prev.parents:
                 raise ValueError("Nested or duplicate local sync folder mappings are forbidden")
 
+        resolved.mkdir(parents=True, exist_ok=True)
         mid = str(uuid.uuid4())
         now = utcnow_iso()
         with self.db.transaction() as conn:
@@ -159,17 +180,17 @@ class SyncEngine:
             if rel in seen_nfc:
                 raise ValueError(f"Unicode NFC filename collision detected: {rel}")
             seen_nfc.add(rel)
-            sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            sha = _stream_sha256(path)
             stat = path.stat()
             entries[rel] = TreeEntry(rel, sha, stat.st_size, stat.st_mtime)
         return entries
 
-    def _scan_remote(self, bucket_id: str, prefix: str) -> dict[str, TreeEntry]:
+    def _scan_remote(self, workspace_id: str, bucket_id: str, prefix: str) -> dict[str, TreeEntry]:
         entries: dict[str, TreeEntry] = {}
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT id, object_key, sha256, size_bytes, updated_at FROM objects WHERE bucket_id = ? AND is_deleted = 0 AND availability_state = 'available'",
-                (bucket_id,),
+                "SELECT id, object_key, sha256, size_bytes, updated_at FROM objects WHERE workspace_id = ? AND bucket_id = ? AND is_deleted = 0 AND availability_state = 'available'",
+                (workspace_id, bucket_id),
             ).fetchall()
         norm_prefix = prefix.strip("/")
         for row in rows:
@@ -194,6 +215,23 @@ class SyncEngine:
             for r in rows
         }
 
+    async def _download_to_local(self, workspace_id: str, object_id: str, dest_file: Path) -> None:
+        _, stream = await self.storage.open_object_stream(object_id, workspace_id)
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dl = dest_file.parent / f"{dest_file.name}.sp-sync-tmp"
+        if tmp_dl.exists():
+            raise ValueError(f"Reserved sync temp file already exists: {tmp_dl}")
+        try:
+            with open(tmp_dl, "wb") as out:
+                async for chunk in stream:
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp_dl, dest_file)
+        except Exception:
+            tmp_dl.unlink(missing_ok=True)
+            raise
+
     async def run_sync(self, mapping_id: str, workspace_id: str, *, dry_run: bool = False) -> dict[str, object]:
         with self.db.read() as conn:
             m = conn.execute(
@@ -205,7 +243,7 @@ class SyncEngine:
         local_root = Path(m["local_path"]).resolve()
         exclusions = json.loads(m["exclusions_json"] or "[]")
         local_tree = self._scan_local(local_root, exclusions)
-        remote_tree = self._scan_remote(m["bucket_id"], m["remote_prefix"])
+        remote_tree = self._scan_remote(workspace_id, m["bucket_id"], m["remote_prefix"])
         synced_tree = self._load_synced(mapping_id)
 
         actions, aborted, abort_reason = plan_three_way_sync(
@@ -242,25 +280,17 @@ class SyncEngine:
                 raise ValueError("Unsafe sync path")
 
             if act.action == "upload":
-                await self.storage.put_object(
-                    workspace_id=workspace_id,
-                    bucket_id=m["bucket_id"],
-                    object_key=remote_key,
-                    data=local_file.read_bytes(),
-                )
+                with open(local_file, "rb") as fh:
+                    await self.storage.put_object(
+                        workspace_id=workspace_id,
+                        bucket_id=m["bucket_id"],
+                        object_key=remote_key,
+                        data=fh,
+                    )
                 applied.append({"action": "upload", "path": act.relative_path})
             elif act.action == "download":
                 rem_entry = remote_tree[act.relative_path]
-                _, stream = await self.storage.open_object_stream(rem_entry.object_id, workspace_id)  # type: ignore[arg-type]
-                local_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_dl = local_file.parent / f"{local_file.name}.sp-sync-tmp"
-                if tmp_dl.exists():
-                    raise ValueError(f"Reserved sync temp file already exists: {tmp_dl}")
-                buf = bytearray()
-                async for chunk in stream:
-                    buf.extend(chunk)
-                tmp_dl.write_bytes(bytes(buf))
-                os.replace(tmp_dl, local_file)
+                await self._download_to_local(workspace_id, rem_entry.object_id, local_file)  # type: ignore[arg-type]
                 applied.append({"action": "download", "path": act.relative_path})
             elif act.action == "delete_local":
                 local_file.unlink(missing_ok=True)
@@ -294,9 +324,8 @@ class SyncEngine:
                     )
                 applied.append({"action": "conflict", "path": act.relative_path})
 
-        # Update synced baseline for non-conflicting entries
         final_local = self._scan_local(local_root, exclusions)
-        final_remote = self._scan_remote(m["bucket_id"], prefix)
+        final_remote = self._scan_remote(workspace_id, m["bucket_id"], prefix)
         conflict_paths = {a.relative_path for a in actions if a.action == "conflict"}
         now = utcnow_iso()
         with self.db.transaction() as conn:
@@ -319,3 +348,56 @@ class SyncEngine:
             )
 
         return {"mapping_id": mapping_id, "dry_run": False, "aborted": False, "conflicts": conflicts, "applied": applied}
+
+    async def resolve_conflict(self, workspace_id: str, conflict_id: str, resolution: str) -> dict[str, object]:
+        if resolution not in ("keep_local", "keep_remote", "keep_both", "skip", "review_later"):
+            raise ValueError("Invalid resolution choice")
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT sc.*, sm.workspace_id, sm.bucket_id, sm.local_path, sm.remote_prefix
+                FROM sync_conflicts sc
+                JOIN sync_mappings sm ON sm.id = sc.mapping_id
+                WHERE sc.id = ? AND sm.workspace_id = ?
+                """,
+                (conflict_id, workspace_id),
+            ).fetchone()
+        if not row:
+            raise LookupError("Sync conflict not found")
+
+        local_root = Path(row["local_path"]).resolve()
+        rel_path = row["relative_path"]
+        local_file = (local_root / rel_path).resolve()
+        if local_root not in local_file.parents and local_file != local_root:
+            raise ValueError("Unsafe conflict path")
+        prefix = (row["remote_prefix"] or "").strip("/")
+        remote_key = f"{prefix}/{rel_path}" if prefix else rel_path
+
+        remote_obj = None
+        with self.db.read() as conn:
+            remote_obj = conn.execute(
+                "SELECT id FROM objects WHERE workspace_id = ? AND bucket_id = ? AND object_key = ? AND is_deleted = 0",
+                (workspace_id, row["bucket_id"], remote_key),
+            ).fetchone()
+
+        if resolution == "keep_local" and local_file.is_file():
+            with open(local_file, "rb") as fh:
+                await self.storage.put_object(
+                    workspace_id=workspace_id, bucket_id=row["bucket_id"], object_key=remote_key, data=fh
+                )
+        elif resolution == "keep_remote" and remote_obj:
+            await self._download_to_local(workspace_id, remote_obj["id"], local_file)
+        elif resolution == "keep_both" and remote_obj:
+            conflict_copy = local_file.parent / f"{local_file.name}.remote-conflict-{conflict_id[:8]}"
+            await self._download_to_local(workspace_id, remote_obj["id"], conflict_copy)
+
+        now = utcnow_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE sync_conflicts SET resolution = ?, resolved_at = ?
+                WHERE id = ? AND mapping_id IN (SELECT id FROM sync_mappings WHERE workspace_id = ?)
+                """,
+                (resolution, now, conflict_id, workspace_id),
+            )
+        return {"id": conflict_id, "resolution": resolution, "resolved_at": now}

@@ -1,10 +1,11 @@
-"""Bounded image transformation, format negotiation, and deterministic variant cache."""
+"""Bounded image transformation, format negotiation, presets, and deterministic variant cache."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import io
+import logging
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,8 +15,16 @@ from PIL import Image, ImageOps
 from core.config import StowpostConfig
 from core.metadata.db import Database, utcnow_iso
 
+logger = logging.getLogger("stowpost.media.images")
+
 ALLOWED_FORMATS = {"auto", "original", "jpeg", "jpg", "png", "webp", "avif"}
 ALLOWED_FITS = {"contain", "cover", "scale-down"}
+
+IMAGE_PRESETS: dict[str, dict[str, object]] = {
+    "thumbnail": {"w": 240, "h": 240, "fit": "cover", "format": "webp", "q": 78},
+    "card": {"w": 640, "h": 480, "fit": "contain", "format": "webp", "q": 82},
+    "hero": {"w": 1280, "h": 720, "fit": "cover", "format": "webp", "q": 85},
+}
 
 _FORMAT_TO_MIME = {
     "jpeg": ("JPEG", "image/jpeg"),
@@ -88,6 +97,44 @@ class ImageService:
                 Path(r["cache_path"]).unlink(missing_ok=True)
                 conn.execute("DELETE FROM media_variants WHERE id = ?", (r["id"],))
 
+    @staticmethod
+    def _variant_key(version_id: str, req: ImageTransformRequest, target_fmt: str) -> str:
+        spec = (
+            f"{version_id}:{req.width or 0}x{req.height or 0}:{req.fit}:{target_fmt}"
+            f":q{req.quality}:s{int(req.strip_metadata)}"
+        )
+        return hashlib.sha256(spec.encode("utf-8")).hexdigest()
+
+    def get_cached_variant(
+        self,
+        *,
+        object_id: str,
+        version_id: str,
+        original_mime: str,
+        req: ImageTransformRequest,
+        accept_header: str = "",
+    ) -> tuple[bytes, str, str] | None:
+        """Check deterministic variant cache BEFORE reading original bytes from storage."""
+        self.validate_request(req)
+        target_fmt = negotiate_format(req.fmt, accept_header, original_mime)
+        if original_mime == "image/svg+xml" or target_fmt == "original":
+            return None
+        variant_key = self._variant_key(version_id, req, target_fmt)
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT mv.cache_path, mv.etag, mv.format FROM media_variants mv
+                JOIN media_assets ma ON ma.id = mv.asset_id
+                WHERE ma.object_id = ? AND mv.variant_key = ?
+                """,
+                (object_id, variant_key),
+            ).fetchone()
+        if row and Path(row["cache_path"]).is_file():
+            cached_bytes = Path(row["cache_path"]).read_bytes()
+            mime = _FORMAT_TO_MIME.get(row["format"], ("WEBP", "image/webp"))[1]
+            return cached_bytes, mime, row["etag"]
+        return None
+
     async def render_variant(
         self,
         *,
@@ -107,24 +154,21 @@ class ImageService:
             etag = hashlib.sha256(original_bytes).hexdigest()[:32]
             return original_bytes, original_mime, etag, False
 
-        variant_spec = f"{version_id}:{req.width or 0}x{req.height or 0}:{req.fit}:{target_fmt}:q{req.quality}:s{int(req.strip_metadata)}"
-        variant_key = hashlib.sha256(variant_spec.encode("utf-8")).hexdigest()
+        cached = await asyncio.to_thread(
+            lambda: self.get_cached_variant(
+                object_id=object_id,
+                version_id=version_id,
+                original_mime=original_mime,
+                req=req,
+                accept_header=accept_header,
+            )
+        )
+        if cached is not None:
+            return cached[0], cached[1], cached[2], True
 
-        with self.db.read() as conn:
-            row = conn.execute(
-                """
-                SELECT mv.cache_path, mv.etag, mv.format FROM media_variants mv
-                JOIN media_assets ma ON ma.id = mv.asset_id
-                WHERE ma.object_id = ? AND mv.variant_key = ?
-                """,
-                (object_id, variant_key),
-            ).fetchone()
-            if row and Path(row["cache_path"]).is_file():
-                cached_bytes = Path(row["cache_path"]).read_bytes()
-                mime = _FORMAT_TO_MIME.get(row["format"], ("WEBP", "image/webp"))[1]
-                return cached_bytes, mime, row["etag"], True
+        variant_key = self._variant_key(version_id, req, target_fmt)
 
-        def _transform() -> tuple[bytes, str, int, int]:
+        def _transform() -> tuple[bytes, str, str, int, int]:
             with Image.open(io.BytesIO(original_bytes)) as img:
                 img = ImageOps.exif_transpose(img)
                 src_w, src_h = img.size
@@ -141,11 +185,11 @@ class ImageService:
                             img.thumbnail((w, h), Image.Resampling.LANCZOS)
                     elif req.fit == "cover":
                         img = ImageOps.fit(img, (w, h), method=Image.Resampling.LANCZOS)
-                    else:  # contain
+                    else:
                         img.thumbnail((w, h), Image.Resampling.LANCZOS)
 
-                out_fmt = target_fmt
-                pil_fmt, mime_type = _FORMAT_TO_MIME.get(out_fmt, ("WEBP", "image/webp"))
+                actual_fmt = target_fmt
+                pil_fmt, mime_type = _FORMAT_TO_MIME.get(actual_fmt, ("WEBP", "image/webp"))
                 if pil_fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
                     bg = Image.new("RGB", img.size, (255, 255, 255))
                     rgba = img.convert("RGBA")
@@ -163,17 +207,18 @@ class ImageService:
 
                 try:
                     img.save(buf, format=pil_fmt, **save_kwargs)
-                except Exception:
-                    # Graceful fallback to WebP if AVIF encoder is unavailable
+                except Exception as exc:
+                    logger.warning("Format %s encode unavailable (%s); falling back to webp", pil_fmt, exc)
                     buf = io.BytesIO()
+                    actual_fmt = "webp"
                     mime_type = "image/webp"
                     img.save(buf, format="WEBP", quality=req.quality)
-                return buf.getvalue(), mime_type, img.size[0], img.size[1]
+                return buf.getvalue(), actual_fmt, mime_type, img.size[0], img.size[1]
 
-        out_bytes, mime_type, final_w, final_h = await asyncio.to_thread(_transform)
+        out_bytes, actual_fmt, mime_type, final_w, final_h = await asyncio.to_thread(_transform)
         etag = hashlib.sha256(out_bytes).hexdigest()[:32]
-        cache_file = self.cache_root / f"{object_id}_{variant_key}.{target_fmt}"
-        cache_file.write_bytes(out_bytes)
+        cache_file = self.cache_root / f"{object_id}_{variant_key}.{actual_fmt}"
+        await asyncio.to_thread(cache_file.write_bytes, out_bytes)
         now = utcnow_iso()
 
         with self.db.transaction() as conn:
@@ -195,6 +240,6 @@ class ImageService:
                 (id, asset_id, variant_key, format, width, height, quality, size_bytes, cache_path, etag, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (str(uuid.uuid4()), asset_id, variant_key, target_fmt, final_w, final_h, req.quality, len(out_bytes), str(cache_file), etag, now),
+                (str(uuid.uuid4()), asset_id, variant_key, actual_fmt, final_w, final_h, req.quality, len(out_bytes), str(cache_file), etag, now),
             )
         return out_bytes, mime_type, etag, False

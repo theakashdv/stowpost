@@ -1,8 +1,10 @@
-"""STOWPOST versioned REST API (/v1)."""
+"""STOWPOST versioned REST API (/v1) — hardened & extended for v2.0 Foundry."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import secrets
 import tempfile
 import uuid
@@ -20,10 +22,19 @@ from core.storage.base import ObjectNotFoundError, ProviderUnavailableError, Sto
 from providers.local.provider import LocalStorageProvider
 from providers.s3.provider import S3StorageProvider
 from providers.telegram.provider import TelegramStorageProvider, normalize_phone_number
-from server.api.deps import get_container, require_actor, require_admin
+from server.api.deps import get_container, require_actor, require_admin, require_scope, require_writer
 from server.api.state import AppContainer
 
 router = APIRouter(prefix="/v1", tags=["v1"])
+
+
+def _escape_like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\r\n"\\]', "_", name.rsplit("/", 1)[-1]).strip()
+    return cleaned or "download"
 
 
 class SetupRequest(BaseModel):
@@ -102,6 +113,10 @@ class DomainCreateRequest(BaseModel):
     hostname: str
 
 
+class DomainVerifyRequest(BaseModel):
+    token: str | None = None
+
+
 class SyncMappingCreateRequest(BaseModel):
     bucket_id: str
     local_path: str
@@ -158,7 +173,8 @@ async def health(c: AppContainer = Depends(get_container)):
     db_ok = c.db.integrity_check()
     return {
         "status": "ok" if db_ok else "degraded",
-        "version": "0.1.0",
+        "version": "2.0.0",
+        "codename": "FOUNDRY",
         "needs_setup": c.auth.needs_setup(),
         "database": "ok" if db_ok else "error",
         "ffmpeg_available": bool(c.config.ffmpeg_path),
@@ -189,35 +205,49 @@ async def get_settings(actor: Actor = Depends(require_actor), c: AppContainer = 
 
 
 @router.post("/auth/setup")
-async def first_run_setup(body: SetupRequest, response: Response, c: AppContainer = Depends(get_container)):
+async def first_run_setup(body: SetupRequest, request: Request, response: Response, c: AppContainer = Depends(get_container)):
     if not c.auth.needs_setup():
         raise HTTPException(status_code=409, detail="Initial administrator setup already completed")
     try:
-        created = c.auth.create_user(
-            email=body.email,
-            display_name=body.display_name,
-            password=body.password,
-            role="admin",
-            workspace_name=body.workspace_name,
-            quota_bytes=c.config.default_workspace_quota_bytes,
-            local_storage_root=c.config.storage_root,
+        created = await asyncio.to_thread(
+            lambda: c.auth.create_user(
+                email=body.email,
+                display_name=body.display_name,
+                password=body.password,
+                role="admin",
+                workspace_name=body.workspace_name,
+                quota_bytes=c.config.default_workspace_quota_bytes,
+                local_storage_root=c.config.storage_root,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    token, session_info = c.auth.authenticate_password(body.email, body.password, "setup")
-    response.set_cookie("stowpost_session", token, httponly=True, samesite="lax")
+    token, session_info = await asyncio.to_thread(c.auth.authenticate_password, body.email, body.password, "setup")
+    response.set_cookie(
+        "stowpost_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=(request.url.scheme == "https"),
+    )
     return {"user": created, "token": token, "session": session_info}
 
 
 @router.post("/auth/login")
 async def login(body: LoginRequest, request: Request, response: Response, c: AppContainer = Depends(get_container)):
     try:
-        token, session_info = c.auth.authenticate_password(
-            body.email, body.password, request.headers.get("user-agent", "")
+        token, session_info = await asyncio.to_thread(
+            c.auth.authenticate_password, body.email, body.password, request.headers.get("user-agent", "")
         )
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
-    response.set_cookie("stowpost_session", token, httponly=True, samesite="lax")
+    response.set_cookie(
+        "stowpost_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=(request.url.scheme == "https"),
+    )
     return {"token": token, "session": session_info}
 
 
@@ -246,7 +276,7 @@ async def auth_me(actor: Actor = Depends(require_actor)):
 
 
 @router.post("/auth/api-keys")
-async def create_api_key(body: ApiKeyCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_api_key(body: ApiKeyCreateRequest, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     if not actor.user_id:
         raise HTTPException(status_code=403, detail="User context required")
     key = c.auth.create_api_key(
@@ -267,16 +297,30 @@ async def list_api_keys(actor: Actor = Depends(require_actor), c: AppContainer =
             "SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at, last_used_at, created_at FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC",
             (actor.workspace_id,),
         ).fetchall()
-    return [{"id": r["id"], "name": r["name"], "key_prefix": r["key_prefix"], "scopes": json.loads(r["scopes_json"]), "expires_at": r["expires_at"], "revoked_at": r["revoked_at"], "last_used_at": r["last_used_at"], "created_at": r["created_at"]} for r in rows]
+    return [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "key_prefix": r["key_prefix"],
+            "scopes": json.loads(r["scopes_json"]),
+            "expires_at": r["expires_at"],
+            "revoked_at": r["revoked_at"],
+            "last_used_at": r["last_used_at"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
 
 
 @router.delete("/auth/api-keys/{key_id}")
-async def revoke_api_key(key_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def revoke_api_key(key_id: str, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     with c.db.transaction() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ?",
             (utcnow_iso(), key_id, actor.workspace_id),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="API key not found")
     return {"status": "revoked", "id": key_id}
 
 
@@ -294,21 +338,30 @@ async def list_workspaces(actor: Actor = Depends(require_actor), c: AppContainer
     return [dict(r) for r in rows]
 
 
+@router.post("/workspaces/reconcile-quota")
+async def reconcile_quota(actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
+    return c.storage.reconcile_quota(actor.workspace_id)
+
+
 # ── Projects & Storage Providers ────────────────────────────────────────
 
 
 @router.post("/projects")
-async def create_project(body: ProjectCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_project(body: ProjectCreateRequest, actor: Actor = Depends(require_scope("projects:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         proj = c.storage.create_project(actor.workspace_id, body.name, body.slug, body.description)
         _audit(c, actor, "project.create", "project", str(proj["id"]))
         return proj
-    except Exception as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail="Project slug already exists")
+        raise
 
 
 @router.get("/projects")
-async def list_projects(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def list_projects(actor: Actor = Depends(require_scope("projects:read")), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
         rows = conn.execute(
             "SELECT * FROM projects WHERE workspace_id = ? ORDER BY created_at DESC", (actor.workspace_id,)
@@ -317,7 +370,7 @@ async def list_projects(actor: Actor = Depends(require_actor), c: AppContainer =
 
 
 @router.post("/providers")
-async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(require_scope("providers:write", write=True)), c: AppContainer = Depends(get_container)):
     kind = body.kind.strip().lower()
     if kind not in ("local", "s3", "r2", "telegram", "webdav"):
         raise HTTPException(status_code=400, detail="Unsupported provider kind")
@@ -325,7 +378,12 @@ async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(re
 
     cfg = dict(body.config)
     if kind == "local":
-        root = Path(str(cfg.get("root_dir") or (c.config.storage_root / actor.workspace_id / f"local-{uuid.uuid4().hex[:6]}"))).resolve()
+        requested_root = cfg.get("root_dir")
+        if requested_root and actor.role != "admin":
+            raise HTTPException(status_code=403, detail="Only administrators may specify custom host root_dir paths")
+        root = Path(
+            str(requested_root or (c.config.storage_root / actor.workspace_id / f"local-{uuid.uuid4().hex[:6]}"))
+        ).resolve()
         root.mkdir(parents=True, exist_ok=True)
         cfg["root_dir"] = str(root)
         caps = LocalStorageProvider.CAPABILITIES.to_dict()
@@ -362,7 +420,7 @@ async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(re
 
 
 @router.get("/providers")
-async def list_providers(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def list_providers(actor: Actor = Depends(require_scope("providers:read")), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
         rows = conn.execute(
             "SELECT id, name, kind, storage_class_default, config_json, capabilities_json, is_enabled, health_status, health_detail, last_checked_at, created_at FROM storage_providers WHERE workspace_id = ?",
@@ -412,7 +470,7 @@ async def test_provider_health(provider_id: str, actor: Actor = Depends(require_
 
 
 @router.post("/buckets")
-async def create_bucket(body: BucketCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_bucket(body: BucketCreateRequest, actor: Actor = Depends(require_scope("buckets:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         b = c.storage.create_bucket(
             workspace_id=actor.workspace_id,
@@ -426,12 +484,18 @@ async def create_bucket(body: BucketCreateRequest, actor: Actor = Depends(requir
         )
         _audit(c, actor, "bucket.create", "bucket", str(b["id"]))
         return b
-    except Exception as exc:
+    except ProviderUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail="Bucket name already exists")
+        raise
 
 
 @router.get("/buckets")
-async def list_buckets(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def list_buckets(actor: Actor = Depends(require_scope("buckets:read")), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
         rows = conn.execute(
             """
@@ -460,7 +524,7 @@ async def upload_object(
     provider_id: str | None = Form(default=None),
     ttl_seconds: int | None = Form(default=None),
     file: UploadFile = File(...),
-    actor: Actor = Depends(require_actor),
+    actor: Actor = Depends(require_scope("objects:write", write=True)),
     c: AppContainer = Depends(get_container),
 ):
     key = object_key or file.filename or f"upload-{uuid.uuid4().hex[:8]}"
@@ -493,7 +557,7 @@ async def upload_temp_object(
     ttl_seconds: int = Form(default=3600),
     category: str = Form(default="temporary_upload"),
     file: UploadFile = File(...),
-    actor: Actor = Depends(require_actor),
+    actor: Actor = Depends(require_scope("objects:write", write=True)),
     c: AppContainer = Depends(get_container),
 ):
     if ttl_seconds < 1:
@@ -513,7 +577,7 @@ async def upload_temp_object(
 
 
 @router.post("/temp/gc")
-async def trigger_temp_gc(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def trigger_temp_gc(actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     return await c.gc.collect_expired()
 
 
@@ -526,7 +590,7 @@ async def list_objects(
     cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     include_deleted: bool = Query(default=False),
-    actor: Actor = Depends(require_actor),
+    actor: Actor = Depends(require_scope("objects:read")),
     c: AppContainer = Depends(get_container),
 ):
     now = utcnow_iso()
@@ -538,8 +602,8 @@ async def list_objects(
         clauses.append("bucket_id = ?")
         params.append(bucket_id)
     if prefix:
-        clauses.append("object_key LIKE ?")
-        params.append(f"{prefix.lstrip('/')}%")
+        clauses.append("object_key LIKE ? ESCAPE '\\'")
+        params.append(_escape_like(prefix.lstrip("/")))
     if q:
         clauses.append("id IN (SELECT object_id FROM objects_fts WHERE objects_fts MATCH ?)")
         safe_q = '"' + q.replace('"', '""') + '"*'
@@ -562,7 +626,7 @@ async def list_objects(
 
 @router.get("/objects/{object_id}")
 @router.get("/files/{object_id}")
-async def get_object_meta(object_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def get_object_meta(object_id: str, actor: Actor = Depends(require_scope("objects:read")), c: AppContainer = Depends(get_container)):
     try:
         return c.storage.get_object_record(object_id, actor.workspace_id)
     except ObjectNotFoundError as exc:
@@ -571,14 +635,14 @@ async def get_object_meta(object_id: str, actor: Actor = Depends(require_actor),
 
 @router.get("/objects/{object_id}/download")
 @router.get("/downloads/{object_id}")
-async def download_object(object_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def download_object(object_id: str, actor: Actor = Depends(require_scope("objects:read")), c: AppContainer = Depends(get_container)):
     try:
         record, stream = await c.storage.open_object_stream(object_id, actor.workspace_id)
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ProviderUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
-    filename = str(record["object_key"]).rsplit("/", 1)[-1]
+    filename = _safe_filename(str(record["object_key"]))
     return StreamingResponse(
         stream,
         media_type=str(record["mime_type"]),
@@ -588,24 +652,28 @@ async def download_object(object_id: str, actor: Actor = Depends(require_actor),
 
 @router.post("/objects/{object_id}/copy")
 async def copy_object(
-    object_id: str, body: CopyObjectRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    object_id: str, body: CopyObjectRequest, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)
 ):
-    record, stream = await c.storage.open_object_stream(object_id, actor.workspace_id)
-    buf = bytearray()
-    async for chunk in stream:
-        buf.extend(chunk)
-    return await c.storage.put_object(
-        workspace_id=actor.workspace_id,
-        bucket_id=body.target_bucket_id,
-        object_key=body.target_key,
-        data=bytes(buf),
-        mime_type=str(record["mime_type"]),
-    )
+    try:
+        record, stream = await c.storage.open_object_stream(object_id, actor.workspace_id)
+    except ObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stage:
+        async for chunk in stream:
+            stage.write(chunk)
+        stage.seek(0)
+        return await c.storage.put_object(
+            workspace_id=actor.workspace_id,
+            bucket_id=body.target_bucket_id,
+            object_key=body.target_key,
+            data=stage,
+            mime_type=str(record["mime_type"]),
+        )
 
 
 @router.post("/objects/{object_id}/migrate")
 async def migrate_object(
-    object_id: str, body: MigrateObjectRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    object_id: str, body: MigrateObjectRequest, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)
 ):
     try:
         return await c.storage.migrate_object_provider(
@@ -614,7 +682,11 @@ async def migrate_object(
             target_provider_id=body.target_provider_id,
             keep_source=body.keep_source,
         )
-    except Exception as exc:
+    except ObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ProviderUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
@@ -622,7 +694,10 @@ async def migrate_object(
 async def create_signed_url(
     object_id: str, body: SignedUrlRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
 ):
-    c.storage.get_object_record(object_id, actor.workspace_id)
+    try:
+        c.storage.get_object_record(object_id, actor.workspace_id)
+    except ObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     token, exp = c.secrets.sign_token("object", object_id, body.action, body.expires_in_seconds)
     return {
         "object_id": object_id,
@@ -635,7 +710,7 @@ async def create_signed_url(
 
 @router.delete("/objects/{object_id}")
 @router.delete("/files/{object_id}")
-async def delete_object(object_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def delete_object(object_id: str, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         c.storage.soft_delete_object(actor.workspace_id, object_id)
         c.images.invalidate_object(object_id)
@@ -646,18 +721,20 @@ async def delete_object(object_id: str, actor: Actor = Depends(require_actor), c
 
 
 @router.post("/objects/{object_id}/restore")
-async def restore_object(object_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def restore_object(object_id: str, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         return c.storage.restore_object(actor.workspace_id, object_id)
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ── Multipart Uploads (/v1/uploads) ─────────────────────────────────────
 
 
 @router.post("/uploads/multipart")
-async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
         bucket = conn.execute(
             "SELECT * FROM buckets WHERE id = ? AND workspace_id = ?", (body.bucket_id, actor.workspace_id)
@@ -667,7 +744,7 @@ async def init_multipart(body: MultipartInitRequest, actor: Actor = Depends(requ
     provider = c.providers.get_provider(bucket["default_provider_id"], actor.workspace_id)
     up_id = await provider.initiate_multipart_upload(body.object_key)
     now = utcnow_iso()
-    exp = (datetime.now(timezone.utc) + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    exp = (datetime.now(timezone.utc) + timedelta(seconds=c.config.ttl_incomplete_upload_sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     with c.db.transaction() as conn:
         conn.execute(
             """
@@ -684,7 +761,7 @@ async def upload_multipart_part(
     upload_id: str,
     part_number: int,
     file: UploadFile = File(...),
-    actor: Actor = Depends(require_actor),
+    actor: Actor = Depends(require_scope("objects:write", write=True)),
     c: AppContainer = Depends(get_container),
 ):
     with c.db.read() as conn:
@@ -710,7 +787,7 @@ async def upload_multipart_part(
 
 @router.post("/uploads/multipart/{upload_id}/complete")
 async def complete_multipart(
-    upload_id: str, body: MultipartCompleteRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    upload_id: str, body: MultipartCompleteRequest, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)
 ):
     with c.db.read() as conn:
         up = conn.execute(
@@ -720,24 +797,44 @@ async def complete_multipart(
         if not up:
             raise HTTPException(status_code=404, detail="Multipart upload not found")
     provider = c.providers.get_provider(up["provider_id"], actor.workspace_id)
-    parts = [(int(p["part_number"]), str(p.get("etag", ""))) for p in body.parts]
+    try:
+        parts = [(int(p["part_number"]), str(p.get("etag", ""))) for p in body.parts]
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid multipart parts list")
     await provider.complete_multipart_upload(up["object_key"], upload_id, parts)
     stream = await provider.get_object(up["object_key"])
-    assembled = bytearray()
-    async for chunk in stream:
-        assembled.extend(chunk)
-    await provider.delete_object(up["object_key"])
-    record = await c.storage.put_object(
-        workspace_id=actor.workspace_id,
-        bucket_id=up["bucket_id"],
-        object_key=up["object_key"],
-        data=bytes(assembled),
-        mime_type=up["mime_type"],
-        provider_id=up["provider_id"],
-    )
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stage:
+        async for chunk in stream:
+            stage.write(chunk)
+        stage.seek(0)
+        await provider.delete_object(up["object_key"])
+        record = await c.storage.put_object(
+            workspace_id=actor.workspace_id,
+            bucket_id=up["bucket_id"],
+            object_key=up["object_key"],
+            data=stage,
+            mime_type=up["mime_type"],
+            provider_id=up["provider_id"],
+        )
     with c.db.transaction() as conn:
         conn.execute("UPDATE multipart_uploads SET status = 'completed', updated_at = ? WHERE id = ?", (utcnow_iso(), upload_id))
     return record
+
+
+@router.delete("/uploads/multipart/{upload_id}")
+async def abort_multipart(upload_id: str, actor: Actor = Depends(require_scope("objects:write", write=True)), c: AppContainer = Depends(get_container)):
+    with c.db.read() as conn:
+        up = conn.execute(
+            "SELECT * FROM multipart_uploads WHERE id = ? AND workspace_id = ? AND status = 'initiated'",
+            (upload_id, actor.workspace_id),
+        ).fetchone()
+        if not up:
+            raise HTTPException(status_code=404, detail="Multipart upload not found")
+    provider = c.providers.get_provider(up["provider_id"], actor.workspace_id)
+    await provider.abort_multipart_upload(up["object_key"], upload_id)
+    with c.db.transaction() as conn:
+        conn.execute("UPDATE multipart_uploads SET status = 'aborted', updated_at = ? WHERE id = ?", (utcnow_iso(), upload_id))
+    return {"status": "aborted", "upload_id": upload_id}
 
 
 # ── Images, Videos, Audio ───────────────────────────────────────────────
@@ -773,10 +870,13 @@ async def list_videos(actor: Actor = Depends(require_actor), c: AppContainer = D
 async def process_video(
     object_id: str,
     sync_mode: bool = Query(default=False),
-    actor: Actor = Depends(require_actor),
+    actor: Actor = Depends(require_writer),
     c: AppContainer = Depends(get_container),
 ):
-    c.storage.get_object_record(object_id, actor.workspace_id)
+    try:
+        c.storage.get_object_record(object_id, actor.workspace_id)
+    except ObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     if sync_mode:
         _, stream = await c.storage.open_object_stream(object_id, actor.workspace_id)
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
@@ -807,11 +907,14 @@ async def list_audio(actor: Actor = Depends(require_actor), c: AppContainer = De
 
 
 @router.post("/shares")
-async def create_share(body: ShareCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
-    c.storage.get_object_record(body.object_id, actor.workspace_id)
+async def create_share(body: ShareCreateRequest, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
+    try:
+        c.storage.get_object_record(body.object_id, actor.workspace_id)
+    except ObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     raw_token = secrets.token_urlsafe(24)
     token_hash = sha256_hex(raw_token)
-    pw_hash = hash_password(body.password) if body.password else None
+    pw_hash = await asyncio.to_thread(hash_password, body.password) if body.password else None
     now = utcnow_iso()
     exp = (
         (datetime.now(timezone.utc) + timedelta(seconds=body.expires_in_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -841,12 +944,14 @@ async def list_shares(actor: Actor = Depends(require_actor), c: AppContainer = D
 
 
 @router.delete("/shares/{share_id}")
-async def revoke_share(share_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def revoke_share(share_id: str, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     with c.db.transaction() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE share_links SET revoked_at = ? WHERE id = ? AND workspace_id = ?",
             (utcnow_iso(), share_id, actor.workspace_id),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Share link not found")
     return {"status": "revoked", "id": share_id}
 
 
@@ -854,7 +959,7 @@ async def revoke_share(share_id: str, actor: Actor = Depends(require_actor), c: 
 
 
 @router.post("/sites")
-async def create_site(body: SiteCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_site(body: SiteCreateRequest, actor: Actor = Depends(require_scope("sites:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         return c.sites.create_site(
             workspace_id=actor.workspace_id,
@@ -869,7 +974,7 @@ async def create_site(body: SiteCreateRequest, actor: Actor = Depends(require_ac
 
 
 @router.get("/sites")
-async def list_sites(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def list_sites(actor: Actor = Depends(require_scope("sites:read")), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
         rows = conn.execute("SELECT * FROM sites WHERE workspace_id = ? ORDER BY created_at DESC", (actor.workspace_id,)).fetchall()
     return [dict(r) for r in rows]
@@ -877,11 +982,13 @@ async def list_sites(actor: Actor = Depends(require_actor), c: AppContainer = De
 
 @router.post("/sites/{site_id}/deployments")
 async def deploy_site_zip(
-    site_id: str, file: UploadFile = File(...), actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    site_id: str, file: UploadFile = File(...), actor: Actor = Depends(require_scope("sites:write", write=True)), c: AppContainer = Depends(get_container)
 ):
     try:
         data = await file.read()
-        dep = c.sites.deploy_zip(workspace_id=actor.workspace_id, site_id=site_id, zip_bytes=data, source_type="zip")
+        dep = await asyncio.to_thread(
+            lambda: c.sites.deploy_zip(workspace_id=actor.workspace_id, site_id=site_id, zip_bytes=data, source_type="zip")
+        )
         _audit(c, actor, "site.deploy", "deployment", str(dep["id"]))
         return dep
     except DeploymentError as exc:
@@ -911,7 +1018,7 @@ async def list_deployments(site_id: str | None = Query(default=None), actor: Act
 
 
 @router.post("/sites/{site_id}/rollback/{deployment_id}")
-async def rollback_site(site_id: str, deployment_id: str, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def rollback_site(site_id: str, deployment_id: str, actor: Actor = Depends(require_scope("sites:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         dep = c.sites.rollback(workspace_id=actor.workspace_id, site_id=site_id, deployment_id=deployment_id)
         _audit(c, actor, "site.rollback", "deployment", deployment_id)
@@ -921,9 +1028,17 @@ async def rollback_site(site_id: str, deployment_id: str, actor: Actor = Depends
 
 
 @router.post("/sites/{site_id}/domains")
-async def add_domain(site_id: str, body: DomainCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def add_domain(site_id: str, body: DomainCreateRequest, actor: Actor = Depends(require_scope("sites:write", write=True)), c: AppContainer = Depends(get_container)):
     try:
         return c.sites.add_domain(workspace_id=actor.workspace_id, site_id=site_id, hostname=body.hostname)
+    except DeploymentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/domains/{domain_id}/verify")
+async def verify_domain(domain_id: str, body: DomainVerifyRequest, actor: Actor = Depends(require_scope("sites:write", write=True)), c: AppContainer = Depends(get_container)):
+    try:
+        return c.sites.verify_domain(workspace_id=actor.workspace_id, domain_id=domain_id, supplied_token=body.token)
     except DeploymentError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -939,7 +1054,7 @@ async def list_domains(actor: Actor = Depends(require_actor), c: AppContainer = 
 
 
 @router.post("/sync/mappings")
-async def create_sync_mapping(body: SyncMappingCreateRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_sync_mapping(body: SyncMappingCreateRequest, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     try:
         return c.sync.create_mapping(
             workspace_id=actor.workspace_id,
@@ -948,6 +1063,7 @@ async def create_sync_mapping(body: SyncMappingCreateRequest, actor: Actor = Dep
             remote_prefix=body.remote_prefix,
             direction=body.direction,
             exclusions=body.exclusions,
+            allow_arbitrary_path=(actor.role == "admin"),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -962,7 +1078,7 @@ async def list_sync_mappings(actor: Actor = Depends(require_actor), c: AppContai
 
 @router.post("/sync/mappings/{mapping_id}/run")
 async def run_sync_mapping(
-    mapping_id: str, dry_run: bool = Query(default=False), actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    mapping_id: str, dry_run: bool = Query(default=False), actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)
 ):
     try:
         return await c.sync.run_sync(mapping_id, actor.workspace_id, dry_run=dry_run)
@@ -987,16 +1103,14 @@ async def list_sync_conflicts(actor: Actor = Depends(require_actor), c: AppConta
 
 @router.post("/sync/conflicts/{conflict_id}/resolve")
 async def resolve_sync_conflict(
-    conflict_id: str, body: ConflictResolveRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    conflict_id: str, body: ConflictResolveRequest, actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)
 ):
-    if body.resolution not in ("keep_local", "keep_remote", "keep_both", "skip", "review_later"):
-        raise HTTPException(status_code=400, detail="Invalid resolution choice")
-    with c.db.transaction() as conn:
-        conn.execute(
-            "UPDATE sync_conflicts SET resolution = ?, resolved_at = ? WHERE id = ?",
-            (body.resolution, utcnow_iso(), conflict_id),
-        )
-    return {"id": conflict_id, "resolution": body.resolution}
+    try:
+        return await c.sync.resolve_conflict(actor.workspace_id, conflict_id, body.resolution)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ── Jobs, Usage & Backups ───────────────────────────────────────────────
@@ -1044,26 +1158,42 @@ async def get_usage(actor: Actor = Depends(require_actor), c: AppContainer = Dep
 
 
 @router.post("/backups")
-async def create_backup(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
+async def create_backup(actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
     return await c.backups.create_backup(actor.workspace_id)
 
 
 @router.get("/backups")
 async def list_backups(actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
-        rows = conn.execute(
-            "SELECT * FROM backups WHERE workspace_id = ? OR workspace_id IS NULL ORDER BY created_at DESC",
-            (actor.workspace_id,),
-        ).fetchall()
+        if actor.role == "admin":
+            rows = conn.execute(
+                "SELECT * FROM backups WHERE workspace_id = ? OR workspace_id IS NULL ORDER BY created_at DESC",
+                (actor.workspace_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM backups WHERE workspace_id = ? ORDER BY created_at DESC",
+                (actor.workspace_id,),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
 @router.post("/backups/restore-verify")
 async def restore_backup_verify(
-    body: RestoreBackupRequest, actor: Actor = Depends(require_actor), c: AppContainer = Depends(get_container)
+    body: RestoreBackupRequest, actor: Actor = Depends(require_admin), c: AppContainer = Depends(get_container)
 ):
+    archive_path = Path(body.archive_path).resolve()
+    backups_root = c.config.backups_root.resolve()
+    if backups_root not in archive_path.parents and archive_path != backups_root:
+        raise HTTPException(status_code=403, detail="Backup archive must reside within configured backups_root")
     try:
-        return c.backups.restore_into_isolated_dir(Path(body.archive_path), Path(body.target_dir))
+        return await asyncio.to_thread(
+            lambda: c.backups.restore_into_isolated_dir(archive_path, Path(body.target_dir), workspace_id=actor.workspace_id)
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

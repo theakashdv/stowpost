@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
-from core.media.images import ImageTransformRequest
+from core.media.images import IMAGE_PRESETS, ImageTransformRequest
 from core.media.video import RangeNotSatisfiableError, parse_http_range
 from core.permissions.auth import Actor, sha256_hex, verify_password
 from core.storage.base import ObjectNotFoundError, ProviderUnavailableError
@@ -15,6 +16,11 @@ from server.api.deps import get_container, optional_actor
 from server.api.state import ACTIVE_TRANSFERS, CACHE_HITS, CACHE_MISSES, AppContainer, etag_matches
 
 router = APIRouter(tags=["gateway"])
+
+
+def safe_content_disposition_filename(name: str) -> str:
+    cleaned = re.sub(r'[\r\n"\\]', "_", name.rsplit("/", 1)[-1]).strip()
+    return cleaned or "download"
 
 
 def _authorize_object_read(
@@ -33,7 +39,6 @@ def _authorize_object_read(
         raise HTTPException(status_code=404, detail="Bucket not found")
 
     if bucket["visibility"] == "public":
-        # Check if object's active location is on Telegram when public serving is disabled
         if not c.config.allow_telegram_public_serving:
             for loc in record["locations"]:
                 with c.db.read() as conn:
@@ -49,40 +54,46 @@ def _authorize_object_read(
     raise HTTPException(status_code=401, detail="Authentication or valid signed token required for private object")
 
 
-@router.get("/images/{object_id}")
-async def serve_image(
+async def _render_image_response(
+    *,
+    c: AppContainer,
     object_id: str,
     request: Request,
-    w: int | None = Query(default=None),
-    h: int | None = Query(default=None),
-    fit: str = Query(default="contain"),
-    format: str = Query(default="auto"),
-    q: int = Query(default=82),
-    strip: bool = Query(default=True),
-    token: str | None = Query(default=None),
-    actor: Actor | None = Depends(optional_actor),
-    c: AppContainer = Depends(get_container),
-):
+    req: ImageTransformRequest,
+    token: str | None,
+    actor: Actor | None,
+) -> Response:
     try:
         record = _authorize_object_read(c, object_id, actor, token, "read")
     except ObjectNotFoundError:
         raise HTTPException(status_code=404, detail="Image not found")
 
-    req = ImageTransformRequest(width=w, height=h, fit=fit, fmt=format, quality=q, strip_metadata=strip)
     try:
-        _, stream = await c.storage.open_object_stream(object_id)
-        buf = bytearray()
-        async for chunk in stream:
-            buf.extend(chunk)
-        payload, content_type, etag, hit = await c.images.render_variant(
+        accept_header = request.headers.get("accept", "")
+        cached = c.images.get_cached_variant(
             object_id=object_id,
-            workspace_id=str(record["workspace_id"]),
             version_id=str(record["current_version_id"]),
-            original_bytes=bytes(buf),
             original_mime=str(record["mime_type"]),
             req=req,
-            accept_header=request.headers.get("accept", ""),
+            accept_header=accept_header,
         )
+        if cached is not None:
+            payload, content_type, etag = cached
+            hit = True
+        else:
+            _, stream = await c.storage.open_object_stream(object_id)
+            buf = bytearray()
+            async for chunk in stream:
+                buf.extend(chunk)
+            payload, content_type, etag, hit = await c.images.render_variant(
+                object_id=object_id,
+                workspace_id=str(record["workspace_id"]),
+                version_id=str(record["current_version_id"]),
+                original_bytes=bytes(buf),
+                original_mime=str(record["mime_type"]),
+                req=req,
+                accept_header=accept_header,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ProviderUnavailableError as exc:
@@ -105,6 +116,63 @@ async def serve_image(
     if etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return Response(content=payload, status_code=200, media_type=content_type, headers=headers)
+
+
+@router.get("/images/{object_id}")
+@router.get("/i/{object_id}/original")
+async def serve_image(
+    object_id: str,
+    request: Request,
+    w: int | None = Query(default=None),
+    h: int | None = Query(default=None),
+    fit: str = Query(default="contain"),
+    format: str = Query(default="auto"),
+    q: int = Query(default=82),
+    strip: bool = Query(default=True),
+    token: str | None = Query(default=None),
+    actor: Actor | None = Depends(optional_actor),
+    c: AppContainer = Depends(get_container),
+):
+    effective_fmt = "original" if request.url.path.endswith("/original") else format
+    req = ImageTransformRequest(width=w, height=h, fit=fit, fmt=effective_fmt, quality=q, strip_metadata=strip)
+    return await _render_image_response(c=c, object_id=object_id, request=request, req=req, token=token, actor=actor)
+
+
+@router.get("/i/{object_id}/preset/{preset_name}")
+async def serve_image_preset(
+    object_id: str,
+    preset_name: str,
+    request: Request,
+    token: str | None = Query(default=None),
+    actor: Actor | None = Depends(optional_actor),
+    c: AppContainer = Depends(get_container),
+):
+    preset = IMAGE_PRESETS.get(preset_name.lower())
+    if not preset:
+        raise HTTPException(status_code=404, detail=f"Unknown preset: {preset_name}")
+    req = ImageTransformRequest(
+        width=int(preset["w"]),  # type: ignore[arg-type]
+        height=int(preset["h"]),  # type: ignore[arg-type]
+        fit=str(preset["fit"]),
+        fmt=str(preset["format"]),
+        quality=int(preset["q"]),  # type: ignore[arg-type]
+    )
+    return await _render_image_response(c=c, object_id=object_id, request=request, req=req, token=token, actor=actor)
+
+
+@router.get("/i/{object_id}/w/{width}")
+@router.get("/i/{object_id}/w/{width}/format/{fmt}")
+async def serve_image_path_transform(
+    object_id: str,
+    width: int,
+    request: Request,
+    fmt: str = "auto",
+    token: str | None = Query(default=None),
+    actor: Actor | None = Depends(optional_actor),
+    c: AppContainer = Depends(get_container),
+):
+    req = ImageTransformRequest(width=width, fmt=fmt)
+    return await _render_image_response(c=c, object_id=object_id, request=request, req=req, token=token, actor=actor)
 
 
 @router.head("/videos/{object_id}")
@@ -249,21 +317,31 @@ async def resolve_share_link(
         raise HTTPException(status_code=404, detail="Share link not found or revoked")
     if row["expires_at"] and row["expires_at"] <= now:
         raise HTTPException(status_code=410, detail="Share link expired")
-    if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
-        raise HTTPException(status_code=410, detail="Share link download limit reached")
     if row["password_hash"]:
         if not password or not verify_password(password, row["password_hash"]):
             raise HTTPException(status_code=401, detail="Password required for share link")
+
+    # Atomic conditional download_count increment to prevent concurrent max_downloads bypass
+    with c.db.transaction() as conn:
+        cur = conn.execute(
+            """
+            UPDATE share_links
+            SET download_count = download_count + 1
+            WHERE id = ? AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND (max_downloads IS NULL OR download_count < max_downloads)
+            """,
+            (row["id"], now),
+        )
+        if cur.rowcount != 1:
+            raise HTTPException(status_code=410, detail="Share link expired or download limit reached")
 
     try:
         record, stream = await c.storage.open_object_stream(row["object_id"], row["workspace_id"])
     except ObjectNotFoundError:
         raise HTTPException(status_code=410, detail="Shared object no longer exists or expired")
 
-    with c.db.transaction() as conn:
-        conn.execute("UPDATE share_links SET download_count = download_count + 1 WHERE id = ?", (row["id"],))
-
-    filename = str(record["object_key"]).rsplit("/", 1)[-1]
+    filename = safe_content_disposition_filename(str(record["object_key"]))
     return StreamingResponse(
         stream,
         status_code=200,

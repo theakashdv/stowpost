@@ -1,13 +1,16 @@
-"""Temporary object expiration enforcement and asynchronous garbage collection."""
+"""Temporary object expiration enforcement, trash purge, and asynchronous garbage collection."""
 
 from __future__ import annotations
 
+import logging
 import shutil
-from pathlib import Path
 
 from core.config import StowpostConfig
 from core.metadata.db import Database, utcnow_iso
+from core.storage.base import ObjectNotFoundError
 from providers.factory import ProviderRegistry
+
+logger = logging.getLogger("stowpost.lifecycle.gc")
 
 
 class LifecycleGarbageCollector:
@@ -22,12 +25,13 @@ class LifecycleGarbageCollector:
         now = utcnow_iso()
         expired_objects = 0
         cleaned_uploads = 0
+        failed_cleanups = 0
         reclaimed_bytes = 0
 
         with self.db.read() as conn:
             rows = conn.execute(
                 """
-                SELECT o.id, o.workspace_id, o.size_bytes
+                SELECT o.id, o.workspace_id, o.size_bytes, o.is_deleted
                 FROM objects o
                 WHERE o.expires_at IS NOT NULL AND o.expires_at <= ? AND o.availability_state != 'expired'
                 """,
@@ -40,55 +44,74 @@ class LifecycleGarbageCollector:
                     "SELECT id, provider_id, physical_key FROM object_locations WHERE object_id = ? AND status = 'active'",
                     (row["id"],),
                 ).fetchall()
+            all_deleted = True
             for loc in locs:
                 try:
                     provider = self.providers.get_provider(loc["provider_id"], row["workspace_id"])
                     await provider.delete_object(loc["physical_key"])
-                except Exception:
+                except ObjectNotFoundError:
                     pass
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE objects SET is_deleted = 1, availability_state = 'expired', updated_at = ? WHERE id = ?",
-                    (now, row["id"]),
-                )
-                conn.execute(
-                    "UPDATE object_locations SET status = 'deleted' WHERE object_id = ?",
-                    (row["id"],),
-                )
-                conn.execute(
-                    "UPDATE temporary_objects SET expired_locked = 1, cleaned_at = ? WHERE object_id = ?",
-                    (now, row["id"]),
-                )
-                conn.execute(
-                    "UPDATE workspaces SET used_bytes = MAX(0, used_bytes - ?), updated_at = ? WHERE id = ?",
-                    (row["size_bytes"], now, row["workspace_id"]),
-                )
-            expired_objects += 1
-            reclaimed_bytes += int(row["size_bytes"])
+                except Exception as exc:
+                    all_deleted = False
+                    failed_cleanups += 1
+                    logger.warning("GC failed to delete physical key %s: %s", loc["physical_key"], exc)
 
-        # Clean expired multipart uploads
+            with self.db.transaction() as conn:
+                if all_deleted:
+                    conn.execute(
+                        "UPDATE objects SET is_deleted = 1, availability_state = 'expired', updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE object_locations SET status = 'deleted' WHERE object_id = ?",
+                        (row["id"],),
+                    )
+                    conn.execute(
+                        "UPDATE temporary_objects SET expired_locked = 1, cleaned_at = ? WHERE object_id = ?",
+                        (now, row["id"]),
+                    )
+                    conn.execute("DELETE FROM objects_fts WHERE object_id = ?", (row["id"],))
+                    if not row["is_deleted"]:
+                        conn.execute(
+                            "UPDATE workspaces SET used_bytes = MAX(0, used_bytes - ?), updated_at = ? WHERE id = ?",
+                            (row["size_bytes"], now, row["workspace_id"]),
+                        )
+                        reclaimed_bytes += int(row["size_bytes"])
+                    expired_objects += 1
+                else:
+                    # Immediately revoke access while keeping physical cleanup retryable
+                    conn.execute(
+                        "UPDATE temporary_objects SET expired_locked = 1 WHERE object_id = ?",
+                        (row["id"],),
+                    )
+
         with self.db.read() as conn:
             stale_uploads = conn.execute(
                 "SELECT id, workspace_id, provider_id, object_key, provider_upload_id FROM multipart_uploads WHERE status = 'initiated' AND expires_at <= ?",
                 (now,),
             ).fetchall()
         for up in stale_uploads:
+            aborted = True
             try:
                 provider = self.providers.get_provider(up["provider_id"], up["workspace_id"])
                 if up["provider_upload_id"]:
                     await provider.abort_multipart_upload(up["object_key"], up["provider_upload_id"])
-            except Exception:
-                pass
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE multipart_uploads SET status = 'expired', updated_at = ? WHERE id = ?",
-                    (now, up["id"]),
-                )
-            cleaned_uploads += 1
+            except Exception as exc:
+                aborted = False
+                failed_cleanups += 1
+                logger.warning("GC failed to abort expired multipart upload %s: %s", up["id"], exc)
+            if aborted:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE multipart_uploads SET status = 'expired', updated_at = ? WHERE id = ?",
+                        (now, up["id"]),
+                    )
+                cleaned_uploads += 1
 
         return {
             "expired_objects": expired_objects,
             "cleaned_uploads": cleaned_uploads,
+            "failed_cleanups": failed_cleanups,
             "reclaimed_bytes": reclaimed_bytes,
         }
 

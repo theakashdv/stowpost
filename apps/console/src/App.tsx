@@ -1,55 +1,61 @@
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Activity,
   Archive,
   Clock,
-  Database as DbIcon,
+  Command,
   FolderOpen,
   Globe,
   HardDrive,
   Image as ImageIcon,
   KeyRound,
+  Layers,
   LayoutDashboard,
   LogOut,
   Moon,
   RefreshCw,
+  Search,
   Sun,
   Upload,
   Video,
+  Workflow,
+  X,
 } from 'lucide-react';
-import { FormEvent, ReactNode, useEffect, useState } from 'react';
-import { apiFetch, formatBytes } from './api';
+import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react';
+import {
+  ApiKeyRecord,
+  apiFetch,
+  AuditEvent,
+  BackupRecord,
+  Bucket,
+  DeploymentRecord,
+  formatBytes,
+  formatDate,
+  getErrorMessage,
+  HealthResp,
+  MeResp,
+  ProcessingJob,
+  Project,
+  SectionId,
+  SiteRecord,
+  StorageObject,
+  StorageProvider,
+  SyncMapping,
+  UsageResp,
+} from './api';
+import { CommandPalette, PaletteNavItem } from './components/CommandPalette';
+import { ObjectInspector } from './components/ObjectInspector';
 import { StowpostLogo } from './Logo';
+import { DamSearchView } from './views/DamSearchView';
+import {
+  BackupsDiagnosticsView,
+  ProvidersView,
+  SitesDomainsView,
+  SyncView,
+} from './views/OperationsViews';
+import { PoolsView } from './views/PoolsView';
+import { WorkflowsPluginsView } from './views/WorkflowsPluginsView';
 
 const queryClient = new QueryClient();
-
-type Section =
-  | 'overview'
-  | 'files'
-  | 'media'
-  | 'sites'
-  | 'providers'
-  | 'sync'
-  | 'keys'
-  | 'backups';
-
-interface HealthResp {
-  status: string;
-  version: string;
-  needs_setup: boolean;
-  database: string;
-  ffmpeg_available: boolean;
-}
-
-interface UsageResp {
-  quota_bytes: number;
-  used_bytes: number;
-  stored_bytes: number;
-  object_count: number;
-  temp_object_count: number;
-  queued_jobs: number;
-  site_count: number;
-}
 
 function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => void }) {
   const [email, setEmail] = useState('');
@@ -67,7 +73,12 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
       if (needsSetup) {
         await apiFetch('/v1/auth/setup', {
           method: 'POST',
-          body: JSON.stringify({ email, password, display_name: displayName, workspace_name: workspaceName }),
+          body: JSON.stringify({
+            email,
+            password,
+            display_name: displayName,
+            workspace_name: workspaceName,
+          }),
         });
       } else {
         await apiFetch('/v1/auth/login', {
@@ -77,7 +88,7 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
       }
       onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(getErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -92,7 +103,7 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
         <h1 style={{ fontSize: 18, margin: '0 0 6px' }}>
           {needsSetup ? 'Initial Administrator Setup' : 'Sign in to STOWPOST'}
         </h1>
-        <p style={{ color: 'var(--text-muted)', margin: '0 0 16px' }}>
+        <p className="muted" style={{ margin: '0 0 16px' }}>
           {needsSetup
             ? 'Create the local administrator account and default workspace.'
             : 'Authenticate with your self-hosted STOWPOST credentials.'}
@@ -100,25 +111,52 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
         <form onSubmit={submit} style={{ display: 'grid', gap: 10 }}>
           {needsSetup && (
             <>
-              <label>
-                <div className="metric-label">Display Name</div>
-                <input className="input" style={{ width: '100%' }} value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
+              <label className="field">
+                <span className="metric-label">Display Name</span>
+                <input
+                  className="input"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  required
+                />
               </label>
-              <label>
-                <div className="metric-label">Workspace Name</div>
-                <input className="input" style={{ width: '100%' }} value={workspaceName} onChange={(e) => setWorkspaceName(e.target.value)} required />
+              <label className="field">
+                <span className="metric-label">Workspace Name</span>
+                <input
+                  className="input"
+                  value={workspaceName}
+                  onChange={(e) => setWorkspaceName(e.target.value)}
+                  required
+                />
               </label>
             </>
           )}
-          <label>
-            <div className="metric-label">Email</div>
-            <input className="input" type="email" style={{ width: '100%' }} value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <label className="field">
+            <span className="metric-label">Email</span>
+            <input
+              className="input"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
           </label>
-          <label>
-            <div className="metric-label">Password (min 8 chars)</div>
-            <input className="input" type="password" minLength={8} style={{ width: '100%' }} value={password} onChange={(e) => setPassword(e.target.value)} required />
+          <label className="field">
+            <span className="metric-label">Password (min 8 chars)</span>
+            <input
+              className="input"
+              type="password"
+              minLength={8}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
           </label>
-          {error && <div style={{ color: 'var(--danger)' }}>{error}</div>}
+          {error && (
+            <div className="banner banner-error" role="alert" style={{ marginBottom: 0 }}>
+              {error}
+            </div>
+          )}
           <button className="btn btn-primary" type="submit" disabled={busy}>
             {busy ? 'Working...' : needsSetup ? 'Initialize STOWPOST' : 'Sign In'}
           </button>
@@ -128,93 +166,173 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
   );
 }
 
+interface NavGroup {
+  group: string;
+  items: Array<PaletteNavItem & { icon: ReactNode }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    group: 'Core',
+    items: [
+      { id: 'overview', label: 'Overview', keywords: 'dashboard usage activity metrics', icon: <LayoutDashboard size={16} /> },
+      { id: 'files', label: 'Buckets & Files', keywords: 'objects projects upload storage', icon: <FolderOpen size={16} /> },
+      { id: 'dam', label: 'DAM & Search', keywords: 'operators collections tags duplicates', icon: <Search size={16} /> },
+    ],
+  },
+  {
+    group: 'Storage Fabric',
+    items: [
+      { id: 'pools', label: 'Storage Pools', keywords: 'placement decisions replication members', icon: <Layers size={16} /> },
+      { id: 'providers', label: 'Storage Providers', keywords: 'local s3 r2 telegram health', icon: <HardDrive size={16} /> },
+    ],
+  },
+  {
+    group: 'Delivery & Automation',
+    items: [
+      { id: 'media', label: 'Media Delivery', keywords: 'images webp video hls stream', icon: <ImageIcon size={16} /> },
+      { id: 'sites', label: 'Sites & Domains', keywords: 'static hosting deploy rollback dns', icon: <Globe size={16} /> },
+      { id: 'workflows', label: 'Workflows & Plugins', keywords: 'automation rules triggers extensions', icon: <Workflow size={16} /> },
+    ],
+  },
+  {
+    group: 'Operations',
+    items: [
+      { id: 'sync', label: 'Sync & Conflicts', keywords: 'folder mapping jobs worker queue', icon: <RefreshCw size={16} /> },
+      { id: 'keys', label: 'API Keys', keywords: 'tokens credentials scopes', icon: <KeyRound size={16} /> },
+      { id: 'backups', label: 'Backups & Diagnostics', keywords: 'health quota reconcile portability export gc', icon: <Archive size={16} /> },
+    ],
+  },
+];
+
+const ALL_NAV_ITEMS: PaletteNavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+
 function ConsoleApp() {
   const qc = useQueryClient();
-  const [section, setSection] = useState<Section>('overview');
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [section, setSection] = useState<SectionId>('overview');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('stowpost-theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [statusBanner, setStatusBanner] = useState<{ text: string; isError: boolean } | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [inspectedObject, setInspectedObject] = useState<StorageObject | null>(null);
+  const [damInitialQuery, setDamInitialQuery] = useState('');
+
   const [searchQ, setSearchQ] = useState('');
-  const [selectedBucket, setSelectedBucket] = useState<string>('');
-  const [previewObject, setPreviewObject] = useState<any | null>(null);
+  const [selectedBucket, setSelectedBucket] = useState('');
+  const [includeDeleted, setIncludeDeleted] = useState(false);
+  const [previewObject, setPreviewObject] = useState<StorageObject | null>(null);
+
+  const setStatus = useCallback((text: string, isError = false) => {
+    setStatusBanner({ text, isError });
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('stowpost-theme', theme);
+    } catch {
+      // ignore storage failure
+    }
   }, [theme]);
 
-  const health = useQuery({ queryKey: ['health'], queryFn: () => apiFetch<HealthResp>('/v1/health') });
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const health = useQuery({
+    queryKey: ['health'],
+    queryFn: () => apiFetch<HealthResp>('/v1/health'),
+  });
   const me = useQuery({
     queryKey: ['me'],
-    queryFn: () => apiFetch<{ email: string; role: string; workspace_id: string }>('/v1/auth/me'),
+    queryFn: () => apiFetch<MeResp>('/v1/auth/me'),
     retry: false,
   });
+
+  const authed = Boolean(me.data);
 
   const usage = useQuery({
     queryKey: ['usage'],
     queryFn: () => apiFetch<UsageResp>('/v1/usage'),
-    enabled: Boolean(me.data),
+    enabled: authed,
   });
   const projects = useQuery({
     queryKey: ['projects'],
-    queryFn: () => apiFetch<any[]>('/v1/projects'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<Project[]>('/v1/projects'),
+    enabled: authed,
   });
   const buckets = useQuery({
     queryKey: ['buckets'],
-    queryFn: () => apiFetch<any[]>('/v1/buckets'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<Bucket[]>('/v1/buckets'),
+    enabled: authed,
   });
   const providers = useQuery({
     queryKey: ['providers'],
-    queryFn: () => apiFetch<any[]>('/v1/providers'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<StorageProvider[]>('/v1/providers'),
+    enabled: authed,
   });
   const objects = useQuery({
-    queryKey: ['objects', selectedBucket, searchQ],
+    queryKey: ['objects', selectedBucket, searchQ, includeDeleted],
     queryFn: () => {
       const p = new URLSearchParams();
       if (selectedBucket) p.set('bucket_id', selectedBucket);
       if (searchQ) p.set('q', searchQ);
-      return apiFetch<{ items: any[] }>(`/v1/objects?${p.toString()}`);
+      if (includeDeleted) p.set('include_deleted', 'true');
+      return apiFetch<{ items: StorageObject[] }>(`/v1/objects?${p.toString()}`);
     },
-    enabled: Boolean(me.data),
+    enabled: authed,
   });
   const sites = useQuery({
     queryKey: ['sites'],
-    queryFn: () => apiFetch<any[]>('/v1/sites'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<SiteRecord[]>('/v1/sites'),
+    enabled: authed,
   });
   const deployments = useQuery({
     queryKey: ['deployments'],
-    queryFn: () => apiFetch<any[]>('/v1/deployments'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<DeploymentRecord[]>('/v1/deployments'),
+    enabled: authed,
   });
   const keys = useQuery({
     queryKey: ['keys'],
-    queryFn: () => apiFetch<any[]>('/v1/auth/api-keys'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<ApiKeyRecord[]>('/v1/auth/api-keys'),
+    enabled: authed,
   });
   const backups = useQuery({
     queryKey: ['backups'],
-    queryFn: () => apiFetch<any[]>('/v1/backups'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<BackupRecord[]>('/v1/backups'),
+    enabled: authed,
   });
   const activity = useQuery({
     queryKey: ['activity'],
-    queryFn: () => apiFetch<any[]>('/v1/activity'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<AuditEvent[]>('/v1/activity'),
+    enabled: authed,
   });
   const jobs = useQuery({
     queryKey: ['jobs'],
-    queryFn: () => apiFetch<any[]>('/v1/jobs'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<ProcessingJob[]>('/v1/jobs'),
+    enabled: authed,
   });
   const syncMappings = useQuery({
     queryKey: ['sync-mappings'],
-    queryFn: () => apiFetch<any[]>('/v1/sync/mappings'),
-    enabled: Boolean(me.data),
+    queryFn: () => apiFetch<SyncMapping[]>('/v1/sync/mappings'),
+    enabled: authed,
   });
 
-  const refreshAll = () => qc.invalidateQueries();
+  const refreshAll = useCallback(() => {
+    void qc.invalidateQueries();
+  }, [qc]);
 
   const uploadMut = useMutation({
     mutationFn: async (vars: { bucketId: string; file: File; ttlSeconds?: number }) => {
@@ -225,51 +343,179 @@ function ConsoleApp() {
       return apiFetch(vars.ttlSeconds ? '/v1/temp' : '/v1/objects', { method: 'POST', body: fd });
     },
     onSuccess: () => {
-      setStatusMsg('Upload committed and verified.');
+      setStatus('Upload committed and verified.');
       refreshAll();
     },
-    onError: (e: Error) => setStatusMsg(`Error: ${e.message}`),
+    onError: (err) => setStatus(getErrorMessage(err), true),
   });
+
+  const createProjectMut = useMutation({
+    mutationFn: async (name: string) => {
+      const slug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-|-$/g, '');
+      return apiFetch('/v1/projects', { method: 'POST', body: JSON.stringify({ name, slug }) });
+    },
+    onSuccess: () => {
+      setStatus('Project created.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const createBucketMut = useMutation({
+    mutationFn: async (vars: {
+      project_id: string;
+      name: string;
+      visibility: string;
+      storage_class: string;
+      default_provider_id: string | null;
+    }) => apiFetch('/v1/buckets', { method: 'POST', body: JSON.stringify(vars) }),
+    onSuccess: () => {
+      setStatus('Bucket created.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const deleteObjectMut = useMutation({
+    mutationFn: (objectId: string) => apiFetch(`/v1/objects/${objectId}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      setStatus('Object soft-deleted.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const restoreObjectMut = useMutation({
+    mutationFn: (objectId: string) => apiFetch(`/v1/objects/${objectId}/restore`, { method: 'POST' }),
+    onSuccess: () => {
+      setStatus('Object restored.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const hlsMut = useMutation({
+    mutationFn: (objectId: string) => apiFetch(`/v1/videos/${objectId}/process`, { method: 'POST' }),
+    onSuccess: () => {
+      setStatus('HLS transcode job queued.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const createKeyMut = useMutation({
+    mutationFn: (name: string) =>
+      apiFetch<{ api_key: string }>('/v1/auth/api-keys', {
+        method: 'POST',
+        body: JSON.stringify({ name, scopes: ['*'] }),
+      }),
+    onSuccess: (created) => {
+      setStatus(`New API Key (save once): ${created.api_key}`);
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const revokeKeyMut = useMutation({
+    mutationFn: (keyId: string) => apiFetch(`/v1/auth/api-keys/${keyId}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      setStatus('API key revoked.');
+      refreshAll();
+    },
+    onError: (err) => setStatus(getErrorMessage(err), true),
+  });
+
+  const reconcileQuotaAction = async () => {
+    try {
+      const res = await apiFetch<{ used_bytes?: number }>('/v1/workspaces/reconcile-quota', { method: 'POST' });
+      setStatus(
+        res.used_bytes !== undefined
+          ? `Quota reconciled: ${formatBytes(res.used_bytes)} used.`
+          : 'Workspace quota reconciled.'
+      );
+      refreshAll();
+    } catch (err) {
+      setStatus(getErrorMessage(err), true);
+    }
+  };
+
+  const exportPortabilityAction = async () => {
+    try {
+      const res = await fetch('/v1/portability/export', { credentials: 'include' });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(txt || `${res.status} ${res.statusText}`);
+      }
+      const blob = await res.blob();
+      const ct = res.headers.get('content-type') || '';
+      const ext = ct.includes('zip') ? 'zip' : ct.includes('tar') || ct.includes('gzip') ? 'tar.gz' : 'json';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `stowpost-portability-export.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatus('Portability export downloaded.');
+    } catch (err) {
+      setStatus(getErrorMessage(err), true);
+    }
+  };
 
   if (health.isLoading) {
     return <div style={{ padding: 32 }}>Checking STOWPOST node health...</div>;
   }
 
-  if (!me.data) {
-    return <AuthGate needsSetup={Boolean(health.data?.needs_setup)} onDone={() => refreshAll()} />;
+  if (health.isError) {
+    return (
+      <main style={{ maxWidth: 520, margin: '64px auto', padding: 20 }}>
+        <div className="banner banner-error" role="alert">
+          Unable to reach STOWPOST node: {getErrorMessage(health.error)}
+        </div>
+      </main>
+    );
   }
 
-  const navItems: { id: Section; label: string; icon: ReactNode }[] = [
-    { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={16} /> },
-    { id: 'files', label: 'Buckets & Files', icon: <FolderOpen size={16} /> },
-    { id: 'media', label: 'Media Delivery', icon: <ImageIcon size={16} /> },
-    { id: 'sites', label: 'Static Websites', icon: <Globe size={16} /> },
-    { id: 'providers', label: 'Storage Providers', icon: <HardDrive size={16} /> },
-    { id: 'sync', label: 'Sync & Jobs', icon: <RefreshCw size={16} /> },
-    { id: 'keys', label: 'API Keys', icon: <KeyRound size={16} /> },
-    { id: 'backups', label: 'Backups & Health', icon: <Archive size={16} /> },
-  ];
+  if (!me.data) {
+    return <AuthGate needsSetup={Boolean(health.data?.needs_setup)} onDone={refreshAll} />;
+  }
 
   const activeBucketId = selectedBucket || buckets.data?.[0]?.id || '';
+  const activeNav = ALL_NAV_ITEMS.find((n) => n.id === section);
+  const providerList = providers.data ?? [];
 
   return (
     <div className="layout">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
       <aside className="sidebar" aria-label="Primary navigation">
         <StowpostLogo />
         <nav className="nav-list">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="nav-btn"
-              aria-current={section === item.id ? 'page' : undefined}
-              onClick={() => setSection(item.id)}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
+          {NAV_GROUPS.map((grp) => (
+            <div key={grp.group}>
+              <div className="nav-group-label">{grp.group}</div>
+              {grp.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="nav-btn"
+                  aria-current={section === item.id ? 'page' : undefined}
+                  onClick={() => setSection(item.id)}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
+
         <div style={{ marginTop: 'auto', display: 'grid', gap: 8 }}>
           <button
             type="button"
@@ -283,9 +529,13 @@ function ConsoleApp() {
             type="button"
             className="btn"
             onClick={async () => {
-              await apiFetch('/v1/auth/logout', { method: 'POST' });
-              qc.clear();
-              refreshAll();
+              try {
+                await apiFetch('/v1/auth/logout', { method: 'POST' });
+                qc.clear();
+                refreshAll();
+              } catch (err) {
+                setStatus(getErrorMessage(err), true);
+              }
             }}
           >
             <LogOut size={14} />
@@ -294,23 +544,45 @@ function ConsoleApp() {
         </div>
       </aside>
 
-      <main className="main">
+      <main id="main-content" className="main" tabIndex={-1}>
         <header className="topbar">
           <div>
-            <h1 style={{ margin: 0, fontSize: 19 }}>
-              {navItems.find((n) => n.id === section)?.label}
-            </h1>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {me.data.email} · {me.data.role} · Node v{health.data?.version}
+            <h1 style={{ margin: 0, fontSize: 19 }}>{activeNav?.label}</h1>
+            <div className="muted" style={{ fontSize: 12 }}>
+              {me.data.email} · {me.data.role} · Node v{health.data?.version} · DB {health.data?.database}
             </div>
           </div>
           <div className="row-actions">
-            {statusMsg && <span className="badge">{statusMsg}</span>}
-            <button type="button" className="btn" onClick={() => refreshAll()}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Open command palette (Ctrl+K)"
+            >
+              <Command size={14} /> Command Palette <span className="kbd">Ctrl+K</span>
+            </button>
+            <button type="button" className="btn" onClick={refreshAll}>
               <RefreshCw size={14} /> Refresh
             </button>
           </div>
         </header>
+
+        {statusBanner && (
+          <div
+            className={`banner ${statusBanner.isError ? 'banner-error' : 'banner-ok'}`}
+            role={statusBanner.isError ? 'alert' : 'status'}
+          >
+            <span style={{ wordBreak: 'break-word' }}>{statusBanner.text}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setStatusBanner(null)}
+              aria-label="Dismiss notification"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
 
         {section === 'overview' && (
           <>
@@ -318,50 +590,63 @@ function ConsoleApp() {
               <div className="panel">
                 <div className="metric-label">Stored Bytes</div>
                 <div className="metric-value">{formatBytes(usage.data?.stored_bytes || 0)}</div>
+                <div className="metric-sub">
+                  Quota: {usage.data?.quota_bytes ? formatBytes(usage.data.quota_bytes) : 'Unlimited'}
+                </div>
               </div>
               <div className="panel">
                 <div className="metric-label">Objects</div>
                 <div className="metric-value">{usage.data?.object_count ?? 0}</div>
+                <div className="metric-sub">Active workspace objects</div>
               </div>
               <div className="panel">
                 <div className="metric-label">Temporary Objects</div>
                 <div className="metric-value">{usage.data?.temp_object_count ?? 0}</div>
+                <div className="metric-sub">TTL-bounded entries</div>
               </div>
               <div className="panel">
                 <div className="metric-label">Static Sites</div>
                 <div className="metric-value">{usage.data?.site_count ?? 0}</div>
+                <div className="metric-sub">Configured sites</div>
               </div>
               <div className="panel">
                 <div className="metric-label">Queued Jobs</div>
                 <div className="metric-value">{usage.data?.queued_jobs ?? 0}</div>
+                <div className="metric-sub">
+                  FFmpeg: {health.data?.ffmpeg_available ? 'ready' : 'not detected'}
+                </div>
               </div>
             </section>
 
             <div className="panel">
-              <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Recent Activity</h2>
+              <div className="panel-header">
+                <h2 className="panel-title">Recent Audit Activity</h2>
+              </div>
               {!activity.data?.length ? (
-                <p style={{ color: 'var(--text-muted)' }}>No recorded audit activity yet.</p>
+                <p className="muted" style={{ margin: 0 }}>No recorded audit activity yet.</p>
               ) : (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>Action</th>
-                      <th>Resource</th>
-                      <th>ID</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activity.data.slice(0, 15).map((ev) => (
-                      <tr key={ev.id}>
-                        <td className="mono">{ev.created_at}</td>
-                        <td>{ev.action}</td>
-                        <td>{ev.resource_type}</td>
-                        <td className="mono">{ev.resource_id}</td>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Action</th>
+                        <th>Resource</th>
+                        <th>ID</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {activity.data.slice(0, 15).map((ev) => (
+                        <tr key={ev.id}>
+                          <td className="mono">{formatDate(ev.created_at)}</td>
+                          <td className="mono">{ev.action}</td>
+                          <td>{ev.resource_type}</td>
+                          <td className="mono">{ev.resource_id}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           </>
@@ -371,50 +656,66 @@ function ConsoleApp() {
           <>
             <div className="panel" style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
                   const fd = new FormData(e.currentTarget);
-                  const name = String(fd.get('pname') || '');
-                  const slug = name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
-                  await apiFetch('/v1/projects', { method: 'POST', body: JSON.stringify({ name, slug }) });
+                  const name = String(fd.get('pname') || '').trim();
+                  if (!name) return;
+                  createProjectMut.mutate(name);
                   e.currentTarget.reset();
-                  refreshAll();
                 }}
                 style={{ display: 'flex', gap: 8, alignItems: 'center' }}
               >
                 <input name="pname" className="input" placeholder="New project name" required />
-                <button className="btn" type="submit">Create Project</button>
+                <button className="btn" type="submit" disabled={createProjectMut.isPending}>
+                  Create Project
+                </button>
               </form>
 
               {projects.data && projects.data.length > 0 && (
                 <form
-                  onSubmit={async (e) => {
+                  onSubmit={(e) => {
                     e.preventDefault();
                     const fd = new FormData(e.currentTarget);
-                    await apiFetch('/v1/buckets', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        project_id: fd.get('project_id'),
-                        name: fd.get('bname'),
-                        visibility: fd.get('visibility'),
-                      }),
+                    const dp = String(fd.get('default_provider_id') || '').trim();
+                    createBucketMut.mutate({
+                      project_id: String(fd.get('project_id') || ''),
+                      name: String(fd.get('bname') || ''),
+                      visibility: String(fd.get('visibility') || 'private'),
+                      storage_class: String(fd.get('storage_class') || 'WARM'),
+                      default_provider_id: dp || null,
                     });
                     e.currentTarget.reset();
-                    refreshAll();
                   }}
                   style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
                 >
-                  <select name="project_id" className="select">
+                  <select name="project_id" className="select" aria-label="Project">
                     {projects.data.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
                   <input name="bname" className="input" placeholder="new-bucket-name" required />
-                  <select name="visibility" className="select">
+                  <select name="visibility" className="select" aria-label="Visibility">
                     <option value="private">private</option>
                     <option value="public">public</option>
                   </select>
-                  <button className="btn btn-primary" type="submit">Create Bucket</button>
+                  <select name="storage_class" className="select" aria-label="Storage class">
+                    <option value="WARM">WARM</option>
+                    <option value="HOT">HOT</option>
+                    <option value="COLD">COLD</option>
+                    <option value="PRIVATE">PRIVATE</option>
+                  </select>
+                  <select name="default_provider_id" className="select" aria-label="Default provider">
+                    <option value="">Auto provider</option>
+                    {providerList.map((prov) => (
+                      <option key={prov.id} value={prov.id}>
+                        {prov.name} ({prov.kind})
+                      </option>
+                    ))}
+                  </select>
+                  <button className="btn btn-primary" type="submit" disabled={createBucketMut.isPending}>
+                    Create Bucket
+                  </button>
                 </form>
               )}
             </div>
@@ -429,17 +730,25 @@ function ConsoleApp() {
                 <option value="">All buckets</option>
                 {buckets.data?.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.name} ({b.visibility})
+                    {b.name} ({b.visibility} · {b.storage_class})
                   </option>
                 ))}
               </select>
               <input
                 aria-label="Search objects"
                 className="input"
-                placeholder="Search object keys..."
+                placeholder="Filter object keys..."
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
               />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={includeDeleted}
+                  onChange={(e) => setIncludeDeleted(e.target.checked)}
+                />
+                <span>Include deleted</span>
+              </label>
               {activeBucketId && (
                 <label className="btn btn-primary">
                   <Upload size={14} /> Upload Object
@@ -449,6 +758,7 @@ function ConsoleApp() {
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) uploadMut.mutate({ bucketId: activeBucketId, file: f });
+                      e.target.value = '';
                     }}
                   />
                 </label>
@@ -462,6 +772,7 @@ function ConsoleApp() {
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) uploadMut.mutate({ bucketId: activeBucketId, file: f, ttlSeconds: 3600 });
+                      e.target.value = '';
                     }}
                   />
                 </label>
@@ -470,64 +781,90 @@ function ConsoleApp() {
 
             <div className="panel">
               {!objects.data?.items.length ? (
-                <p style={{ color: 'var(--text-muted)' }}>No objects stored in this view yet.</p>
+                <p className="muted" style={{ margin: 0 }}>No objects stored in this view yet.</p>
               ) : (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Key</th>
-                      <th>Type</th>
-                      <th>Size</th>
-                      <th>Class</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {objects.data.items.map((obj) => (
-                      <tr key={obj.id}>
-                        <td className="mono">{obj.object_key}</td>
-                        <td>{obj.mime_type}</td>
-                        <td>{formatBytes(obj.size_bytes)}</td>
-                        <td><span className="badge">{obj.storage_class}</span></td>
-                        <td className="row-actions">
-                          <a className="btn" href={`/v1/objects/${obj.id}/download`}>Download</a>
-                          {(obj.mime_type.startsWith('image/') || obj.mime_type.startsWith('video/')) && (
-                            <button className="btn" onClick={() => setPreviewObject(obj)}>Preview</button>
-                          )}
-                          <button
-                            className="btn"
-                            onClick={async () => {
-                              const s = await apiFetch<{ url: string }>('/v1/shares', {
-                                method: 'POST',
-                                body: JSON.stringify({ object_id: obj.id, expires_in_seconds: 900 }),
-                              });
-                              setStatusMsg(`Share URL: ${window.location.origin}${s.url}`);
-                            }}
-                          >
-                            Share (15m)
-                          </button>
-                          <button
-                            className="btn btn-danger"
-                            onClick={async () => {
-                              await apiFetch(`/v1/objects/${obj.id}`, { method: 'DELETE' });
-                              refreshAll();
-                            }}
-                          >
-                            Delete
-                          </button>
-                        </td>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Key</th>
+                        <th>Type</th>
+                        <th>Size</th>
+                        <th>Class</th>
+                        <th>Status</th>
+                        <th>Actions</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {objects.data.items.map((obj) => {
+                        const isDel = Boolean(obj.is_deleted);
+                        return (
+                          <tr key={obj.id}>
+                            <td className="mono">{obj.object_key}</td>
+                            <td>{obj.mime_type}</td>
+                            <td>{formatBytes(obj.size_bytes)}</td>
+                            <td><span className="badge badge-cobalt">{obj.storage_class}</span></td>
+                            <td>
+                              <span className={`badge ${isDel ? 'badge-danger' : 'badge-ok'}`}>
+                                {isDel ? 'deleted' : 'active'}
+                              </span>
+                            </td>
+                            <td className="row-actions">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => setInspectedObject(obj)}
+                              >
+                                Inspect
+                              </button>
+                              <a className="btn btn-sm" href={`/v1/objects/${obj.id}/download`}>
+                                Download
+                              </a>
+                              {(obj.mime_type.startsWith('image/') || obj.mime_type.startsWith('video/')) && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => setPreviewObject(obj)}
+                                >
+                                  Preview
+                                </button>
+                              )}
+                              {isDel ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={restoreObjectMut.isPending}
+                                  onClick={() => restoreObjectMut.mutate(obj.id)}
+                                >
+                                  Restore
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger"
+                                  disabled={deleteObjectMut.isPending}
+                                  onClick={() => deleteObjectMut.mutate(obj.id)}
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
 
             {previewObject && (
               <div className="panel">
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
+                <div className="panel-header">
                   <strong>Preview: {previewObject.object_key}</strong>
-                  <button className="btn" onClick={() => setPreviewObject(null)}>Close</button>
+                  <button type="button" className="btn btn-sm" onClick={() => setPreviewObject(null)}>
+                    Close
+                  </button>
                 </div>
                 {previewObject.mime_type.startsWith('image/') ? (
                   <img
@@ -543,387 +880,201 @@ function ConsoleApp() {
           </>
         )}
 
+        {section === 'dam' && (
+          <DamSearchView
+            initialQuery={damInitialQuery}
+            onInspectObject={setInspectedObject}
+            onStatus={setStatus}
+          />
+        )}
+
+        {section === 'pools' && <PoolsView providers={providerList} onStatus={setStatus} />}
+
+        {section === 'providers' && <ProvidersView providers={providerList} onStatus={setStatus} />}
+
         {section === 'media' && (
           <div className="panel">
-            <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Media Assets</h2>
-            <p style={{ color: 'var(--text-muted)' }}>
+            <div className="panel-header">
+              <h2 className="panel-title">Media Assets</h2>
+            </div>
+            <p className="muted" style={{ marginTop: 0 }}>
               Images transform on demand via <code className="mono">/images/&#123;id&#125;?w=640&amp;format=webp</code>.
               Videos stream via HTTP Range (<code className="mono">/videos/&#123;id&#125;</code>) and support FFmpeg HLS generation.
             </p>
-            <table>
-              <thead>
-                <tr>
-                  <th>Object</th>
-                  <th>MIME</th>
-                  <th>Size</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(objects.data?.items || [])
-                  .filter((o) => o.mime_type.startsWith('image/') || o.mime_type.startsWith('video/'))
-                  .map((o) => (
-                    <tr key={o.id}>
-                      <td className="mono">{o.object_key}</td>
-                      <td>{o.mime_type}</td>
-                      <td>{formatBytes(o.size_bytes)}</td>
-                      <td className="row-actions">
-                        {o.mime_type.startsWith('image/') ? (
-                          <a className="btn" target="_blank" rel="noreferrer" href={`/images/${o.id}?w=640&format=webp`}>
-                            Open WebP (640px)
-                          </a>
-                        ) : (
-                          <>
-                            <a className="btn" target="_blank" rel="noreferrer" href={`/videos/${o.id}`}>
-                              <Video size={14} /> Stream
-                            </a>
-                            <button
-                              className="btn"
-                              onClick={async () => {
-                                await apiFetch(`/v1/videos/${o.id}/process`, { method: 'POST' });
-                                setStatusMsg('HLS transcode job queued.');
-                                refreshAll();
-                              }}
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Object</th>
+                    <th>MIME</th>
+                    <th>Size</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(objects.data?.items || [])
+                    .filter((o) => o.mime_type.startsWith('image/') || o.mime_type.startsWith('video/'))
+                    .map((o) => (
+                      <tr key={o.id}>
+                        <td className="mono">{o.object_key}</td>
+                        <td>{o.mime_type}</td>
+                        <td>{formatBytes(o.size_bytes)}</td>
+                        <td className="row-actions">
+                          <button type="button" className="btn btn-sm" onClick={() => setInspectedObject(o)}>
+                            Inspect
+                          </button>
+                          {o.mime_type.startsWith('image/') ? (
+                            <a
+                              className="btn btn-sm"
+                              target="_blank"
+                              rel="noreferrer"
+                              href={`/images/${o.id}?w=640&format=webp`}
                             >
-                              Generate HLS
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
+                              Open WebP (640px)
+                            </a>
+                          ) : (
+                            <>
+                              <a className="btn btn-sm" target="_blank" rel="noreferrer" href={`/videos/${o.id}`}>
+                                <Video size={14} /> Stream
+                              </a>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={hlsMut.isPending}
+                                onClick={() => hlsMut.mutate(o.id)}
+                              >
+                                Generate HLS
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
         {section === 'sites' && (
-          <>
-            <div className="panel">
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  await apiFetch('/v1/sites', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      project_id: fd.get('project_id'),
-                      name: fd.get('sname'),
-                      slug: fd.get('slug'),
-                      spa_fallback: true,
-                    }),
-                  });
-                  e.currentTarget.reset();
-                  refreshAll();
-                }}
-                style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
-              >
-                <select name="project_id" className="select" required>
-                  {projects.data?.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
-                <input name="sname" className="input" placeholder="Site display name" required />
-                <input name="slug" className="input" placeholder="site-slug" required />
-                <button className="btn btn-primary" type="submit">Create Static Site</button>
-              </form>
-            </div>
-
-            <div className="panel">
-              <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Sites &amp; Deployments</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Slug</th>
-                    <th>Name</th>
-                    <th>Active Deployment</th>
-                    <th>Deploy ZIP</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sites.data?.map((s) => (
-                    <tr key={s.id}>
-                      <td className="mono">{s.slug}</td>
-                      <td>{s.name}</td>
-                      <td className="mono">{s.active_deployment_id || 'none'}</td>
-                      <td className="row-actions">
-                        <label className="btn btn-primary">
-                          Deploy ZIP
-                          <input
-                            type="file"
-                            accept=".zip"
-                            hidden
-                            onChange={async (e) => {
-                              const f = e.target.files?.[0];
-                              if (!f) return;
-                              const fd = new FormData();
-                              fd.append('file', f);
-                              await apiFetch(`/v1/sites/${s.id}/deployments`, { method: 'POST', body: fd });
-                              setStatusMsg(`Deployed ${s.slug}`);
-                              refreshAll();
-                            }}
-                          />
-                        </label>
-                        {s.active_deployment_id && (
-                          <a className="btn" target="_blank" rel="noreferrer" href={`/sites/${s.slug}/`}>
-                            Open Site
-                          </a>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="panel">
-              <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Deployment History &amp; Rollback</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Version</th>
-                    <th>Status</th>
-                    <th>Files</th>
-                    <th>Size</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {deployments.data?.map((d) => (
-                    <tr key={d.id}>
-                      <td>v{d.version_number}</td>
-                      <td><span className="badge">{d.status}</span></td>
-                      <td>{d.file_count}</td>
-                      <td>{formatBytes(d.total_bytes)}</td>
-                      <td>
-                        {d.status !== 'active' && (
-                          <button
-                            className="btn"
-                            onClick={async () => {
-                              await apiFetch(`/v1/sites/${d.site_id}/rollback/${d.id}`, { method: 'POST' });
-                              setStatusMsg(`Rolled back to v${d.version_number}`);
-                              refreshAll();
-                            }}
-                          >
-                            Rollback
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
+          <SitesDomainsView
+            projects={projects.data ?? []}
+            sites={sites.data ?? []}
+            deployments={deployments.data ?? []}
+            onStatus={setStatus}
+            onRefreshAll={refreshAll}
+          />
         )}
 
-        {section === 'providers' && (
-          <div className="panel">
-            <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Configured Storage Providers</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Kind</th>
-                  <th>Default Class</th>
-                  <th>Health</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {providers.data?.map((p) => (
-                  <tr key={p.id}>
-                    <td>{p.name}</td>
-                    <td>{p.kind}</td>
-                    <td><span className="badge">{p.storage_class_default}</span></td>
-                    <td>{p.health_status}</td>
-                    <td>
-                      <button
-                        className="btn"
-                        onClick={async () => {
-                          const r = await apiFetch<{ status: string; detail: string }>(`/v1/providers/${p.id}/test`, { method: 'POST' });
-                          setStatusMsg(`${p.name}: ${r.status} (${r.detail})`);
-                          refreshAll();
-                        }}
-                      >
-                        Test Health
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        {section === 'workflows' && <WorkflowsPluginsView onStatus={setStatus} />}
 
         {section === 'sync' && (
-          <>
-            <div className="panel">
-              <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Folder Sync Mappings</h2>
-              {!syncMappings.data?.length ? (
-                <p style={{ color: 'var(--text-muted)' }}>No folder sync mappings configured.</p>
-              ) : (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Local Path</th>
-                      <th>Direction</th>
-                      <th>Status</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {syncMappings.data.map((m) => (
-                      <tr key={m.id}>
-                        <td className="mono">{m.local_path}</td>
-                        <td>{m.direction}</td>
-                        <td>{m.status}</td>
-                        <td>
-                          <button
-                            className="btn"
-                            onClick={async () => {
-                              await apiFetch(`/v1/sync/mappings/${m.id}/run`, { method: 'POST' });
-                              refreshAll();
-                            }}
-                          >
-                            Sync Now
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-            <div className="panel">
-              <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Background Worker Queue</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Type</th>
-                    <th>Status</th>
-                    <th>Attempts</th>
-                    <th>Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {jobs.data?.map((j) => (
-                    <tr key={j.id}>
-                      <td>{j.job_type}</td>
-                      <td><span className="badge">{j.status}</span></td>
-                      <td>{j.attempts}/{j.max_attempts}</td>
-                      <td className="mono">{j.created_at}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
+          <SyncView
+            buckets={buckets.data ?? []}
+            syncMappings={syncMappings.data ?? []}
+            jobs={jobs.data ?? []}
+            onStatus={setStatus}
+            onRefreshAll={refreshAll}
+          />
         )}
 
         {section === 'keys' && (
           <div className="panel">
+            <div className="panel-header">
+              <h2 className="panel-title">API Keys</h2>
+            </div>
             <form
-              onSubmit={async (e) => {
+              onSubmit={(e) => {
                 e.preventDefault();
                 const fd = new FormData(e.currentTarget);
-                const created = await apiFetch<{ api_key: string }>('/v1/auth/api-keys', {
-                  method: 'POST',
-                  body: JSON.stringify({ name: fd.get('name'), scopes: ['*'] }),
-                });
-                setStatusMsg(`New API Key (save once): ${created.api_key}`);
+                const label = String(fd.get('name') || '').trim();
+                if (!label) return;
+                createKeyMut.mutate(label);
                 e.currentTarget.reset();
-                refreshAll();
               }}
               style={{ display: 'flex', gap: 8, marginBottom: 14 }}
             >
               <input name="name" className="input" placeholder="Key label (e.g. ci-deploy)" required />
-              <button className="btn btn-primary" type="submit">Generate API Key</button>
+              <button className="btn btn-primary" type="submit" disabled={createKeyMut.isPending}>
+                {createKeyMut.isPending ? 'Generating...' : 'Generate API Key'}
+              </button>
             </form>
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Prefix</th>
-                  <th>Status</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {keys.data?.map((k) => (
-                  <tr key={k.id}>
-                    <td>{k.name}</td>
-                    <td className="mono">sp_live_{k.key_prefix}_...</td>
-                    <td>{k.revoked_at ? 'revoked' : 'active'}</td>
-                    <td>
-                      {!k.revoked_at && (
-                        <button
-                          className="btn btn-danger"
-                          onClick={async () => {
-                            await apiFetch(`/v1/auth/api-keys/${k.id}`, { method: 'DELETE' });
-                            refreshAll();
-                          }}
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </td>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                    <th>Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {keys.data?.map((k) => (
+                    <tr key={k.id}>
+                      <td>{k.name}</td>
+                      <td className="mono">sp_live_{k.key_prefix}_...</td>
+                      <td>
+                        <span className={`badge ${k.revoked_at ? 'badge-danger' : 'badge-ok'}`}>
+                          {k.revoked_at ? 'revoked' : 'active'}
+                        </span>
+                      </td>
+                      <td className="mono">{formatDate(k.created_at)}</td>
+                      <td>
+                        {!k.revoked_at && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={revokeKeyMut.isPending}
+                            onClick={() => revokeKeyMut.mutate(k.id)}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
         {section === 'backups' && (
-          <div className="panel">
-            <div className="row-actions" style={{ marginBottom: 14 }}>
-              <button
-                className="btn btn-primary"
-                onClick={async () => {
-                  await apiFetch('/v1/backups', { method: 'POST' });
-                  setStatusMsg('Backup archive created.');
-                  refreshAll();
-                }}
-              >
-                <DbIcon size={14} /> Create Verified Snapshot
-              </button>
-              <button
-                className="btn"
-                onClick={async () => {
-                  const res = await apiFetch<{ expired_objects: number }>('/v1/temp/gc', { method: 'POST' });
-                  setStatusMsg(`GC cleaned ${res.expired_objects} expired temporary object(s).`);
-                  refreshAll();
-                }}
-              >
-                <Activity size={14} /> Run Temp GC
-              </button>
-            </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>Backup Archive</th>
-                  <th>Objects</th>
-                  <th>Size</th>
-                  <th>SHA-256</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {backups.data?.map((b) => (
-                  <tr key={b.id}>
-                    <td className="mono">{b.archive_path}</td>
-                    <td>{b.object_count}</td>
-                    <td>{formatBytes(b.size_bytes)}</td>
-                    <td className="mono">{String(b.checksum_sha256).slice(0, 16)}...</td>
-                    <td><span className="badge">{b.status}</span></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <BackupsDiagnosticsView
+            health={health.data}
+            usage={usage.data}
+            backups={backups.data ?? []}
+            role={me.data.role}
+            onStatus={setStatus}
+            onRefreshAll={refreshAll}
+          />
         )}
       </main>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        navItems={ALL_NAV_ITEMS}
+        onNavigate={setSection}
+        onInspectObject={setInspectedObject}
+        onOpenSearchInDam={(q) => {
+          setDamInitialQuery(q);
+          setSection('dam');
+        }}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onRefreshAll={refreshAll}
+        onReconcileQuota={() => void reconcileQuotaAction()}
+        onExportPortability={() => void exportPortabilityAction()}
+      />
+
+      <ObjectInspector
+        object={inspectedObject}
+        providers={providerList}
+        onClose={() => setInspectedObject(null)}
+        onStatus={setStatus}
+      />
     </div>
   );
 }

@@ -1,0 +1,12 @@
+{
+  "name": "reference-webhook",
+  "version": "1.0.0",
+  "category": "webhook",
+  "description": "Reference outbound webhook dispatcher plugin with SSRF protection and audit logging.",
+  "permissions": [
+    "events:receive",
+    "webhooks:send",
+    "audit:write"
+  ],
+  "entrypoint": "plugin.py:ReferenceWebhookPlugin"
+}

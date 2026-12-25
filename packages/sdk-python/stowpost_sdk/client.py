@@ -1,7 +1,8 @@
-"""Official Python SDK for STOWPOST."""
+"""Official Python SDK for STOWPOST v2.0 (FOUNDRY)."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,11 +10,18 @@ import httpx
 
 
 class StowpostClient:
-    """Typed client for the STOWPOST v1 REST API."""
+    """Typed client for the STOWPOST v1/v2 REST API."""
 
     def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 60.0) -> None:
         headers = {"X-API-Key": api_key} if api_key else {}
         self._client = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
+
+    @classmethod
+    def from_env(cls) -> "StowpostClient":
+        return cls(
+            base_url=os.environ.get("STOWPOST_URL", "http://127.0.0.1:8080"),
+            api_key=os.environ.get("STOWPOST_API_KEY") or os.environ.get("STOWPOST_TOKEN"),
+        )
 
     def close(self) -> None:
         self._client.close()
@@ -60,6 +68,21 @@ class StowpostClient:
 
     def delete_object(self, object_id: str) -> dict[str, Any]:
         r = self._client.delete(f"/v1/objects/{object_id}")
+        r.raise_for_status()
+        return r.json()
+
+    def signed_url(self, object_id: str, expires_in_seconds: int = 900) -> dict[str, Any]:
+        r = self._client.post(f"/v1/objects/{object_id}/signed-url", json={"expires_in_seconds": expires_in_seconds})
+        r.raise_for_status()
+        return r.json()
+
+    def search(self, query: str) -> dict[str, Any]:
+        r = self._client.get("/v1/search", params={"q": query})
+        r.raise_for_status()
+        return r.json()
+
+    def create_pool(self, name: str, purpose: str = "general", storage_class: str = "WARM") -> dict[str, Any]:
+        r = self._client.post("/v1/pools", json={"name": name, "purpose": purpose, "storage_class": storage_class})
         r.raise_for_status()
         return r.json()
 

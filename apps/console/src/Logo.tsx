@@ -1,6 +1,6 @@
 export function StowpostLogo() {
   return (
-    <div className="brand" aria-label="STOWPOST">
+    <div className="brand" aria-label="STOWPOST FOUNDRY">
       <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
         <circle cx="16" cy="16" r="15" fill="#1D4ED8" />
         <path
@@ -17,7 +17,10 @@ export function StowpostLogo() {
           fill="#93C5FD"
         />
       </svg>
-      <span className="brand-wordmark">STOWPOST</span>
+      <div className="brand-text">
+        <span className="brand-wordmark">STOWPOST</span>
+        <span className="brand-edition">FOUNDRY v2.0</span>
+      </div>
     </div>
   );
 }

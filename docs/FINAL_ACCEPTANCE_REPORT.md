@@ -1,57 +1,50 @@
-# STOWPOST — Final Engineering & Acceptance Report
+# STOWPOST v2.0 (FOUNDRY) — Final Engineering & Acceptance Report
 
 ## 1. Feature Classification Matrix
 
 | Feature | Implementation Status | Source Location | Test Status | Known Limitation | Remaining Work |
 |---|---|---|---|---|---|
-| Core Metadata DB & Migrations | **IMPLEMENTED AND VERIFIED** | `stowpost/core/metadata/db.py`, `stowpost/migrations/001_initial.sql` | **PASS** | SQLite tested live; PostgreSQL driver optional (`psycopg`) | Run live PostgreSQL integration suite |
-| Auth, Sessions, RBAC, API Keys, SecretBox | **IMPLEMENTED AND VERIFIED** | `stowpost/core/permissions/auth.py` | **PASS** | Single-node session store; MFA/passkeys schema-ready | Add WebAuthn/TOTP MFA endpoints |
-| Local Filesystem Provider | **IMPLEMENTED AND VERIFIED** | `stowpost/providers/local/provider.py` | **PASS** | Uses compact OS-safe `physical_key` (`<= 31` chars) | Optional Windows LongPaths / multi-disk tiering |
-| Storage Abstraction, Buckets, Migration | **IMPLEMENTED AND VERIFIED** | `stowpost/core/storage/base.py`, `stowpost/core/storage/service.py` | **PASS** | Migration buffers via stream in `migrate_object_provider` | Stream-pipe large migrations without RAM buffer |
-| S3-Compatible API Subset (`/s3/*`) | **IMPLEMENTED AND VERIFIED** | `stowpost/server/api/s3_routes.py` | **PASS** | Subset only (ListV2, Put/Get/Head/Delete/Copy/Multipart) | Add presigned S3 SigV4 URL validation & boto3 CI test |
-| S3 External Storage Provider (`providers/s3`) | **IMPLEMENTED BUT UNVERIFIED** | `stowpost/providers/s3/provider.py` | **NOT RUN** (no live MinIO/R2 in host env) | Requires live S3/MinIO endpoint | Run against live MinIO container in CI |
-| WebDAV Server (`/dav/*`) | **IMPLEMENTED AND VERIFIED** | `stowpost/server/api/webdav_routes.py` | **PASS** | Basic DAV level 1 (`OPTIONS`, `PROPFIND`, `GET`, `PUT`, `DELETE`, `MKCOL`) | Test Windows File Explorer & macOS Finder mounting |
-| Optional Telegram Adapter + TDENC2/TDMP1 | **PARTIALLY IMPLEMENTED** | `stowpost/providers/telegram/provider.py`, `stowpost/providers/telegram/tdenc2.py` | **PASS** (TDENC2 vectors, TDMP1, E.164, FLOOD_WAIT); **NOT RUN** (live MTProto) | Live Telethon session loop not wired for interactive QR/OTP in server | Wire interactive Telethon session manager & test on authorized account |
-| Bounded Image Delivery (`/images/*`) | **IMPLEMENTED AND VERIFIED** | `stowpost/core/media/images.py`, `stowpost/server/gateway/routes.py` | **PASS** | HEIC relies on FFmpeg fallback; watermarking not implemented | Add optional watermarking & libvips acceleration |
-| Video Range Streaming & HLS (`/videos/*`) | **IMPLEMENTED AND VERIFIED** | `stowpost/core/media/video.py`, `stowpost/server/gateway/routes.py` | **PASS** (live FFmpeg MP4 + Range `206`/`416` + HLS + poster) | Software `libx264` CPU preset by default | Add VAAPI/NVENC hardware acceleration flags |
-| Temporary Storage & Lifecycle GC | **IMPLEMENTED AND VERIFIED** | `stowpost/core/lifecycle/gc.py`, `stowpost/server/api/v1_routes.py` | **PASS** | Startup + periodic GC | Add bucket prefix `lifecycle_rules` evaluator |
-| Static Website Hosting & Rollback | **IMPLEMENTED AND VERIFIED** | `stowpost/core/deployments/sites.py`, `stowpost/server/gateway/routes.py` | **PASS** | ZIP/CLI directory deploy implemented; Git webhook clone not implemented | Add isolated Git build runner & live DNS TXT check |
-| 3-Tree Folder Sync Engine | **IMPLEMENTED AND VERIFIED** | `stowpost/core/synchronization/engine.py` | **PASS** | Manual/API trigger; no OS filesystem watcher daemon yet | Add `watchdog` continuous watcher + conflict file download helper |
-| Backup & Isolated Restore Verification | **IMPLEMENTED AND VERIFIED** | `stowpost/core/lifecycle/backup.py` | **PASS** | Tar+gzip + SQLite online backup + per-file SHA-256 verify | Add encrypted backup envelope option & S3 backup target |
-| Web Console (`apps/console`) | **IMPLEMENTED AND VERIFIED (build)** | `stowpost/apps/console/` | **PASS** (`tsc -b && vite build`, served at `/`); **NOT RUN** (Playwright Chromium/Firefox/WebKit) | Visual/browser E2E not executed in headless browsers | Run Playwright Chromium/Firefox/WebKit + axe-core checks |
-| CLI (`apps/cli`) & Python SDK | **IMPLEMENTED AND VERIFIED** | `stowpost/apps/cli/main.py`, `stowpost/packages/sdk-python/` | **PASS** (tested against live `uvicorn` HTTP server) | TypeScript SDK (`packages/sdk-js`) typecheck/runtime tests not run separately | Publish & run JS SDK Vitest/Node tests |
-| Docker, Compose, Caddy, K8s | **IMPLEMENTED BUT UNVERIFIED** | `stowpost/Dockerfile`, `stowpost/compose.yaml`, `stowpost/infrastructure/` | **BLOCKED** (`docker` CLI not installed on host) | Validated structurally by inspection only | Build & run `docker compose up -d --build` on Docker host |
-| Dynamic App Runtime (Section 12) | **NOT IMPLEMENTED** | N/A | **NOT RUN** | Intentionally deferred (Phase 9) behind container isolation boundary | Implement isolated container runner with cgroup limits |
+| Core Metadata DB & Migrations (`001`–`003`) | **IMPLEMENTED AND VERIFIED** | `core/metadata/db.py`, `migrations/001_initial.sql`, `002_foundry_v2.sql`, `003_v2_security_indexes.sql` | **PASS** | SQLite WAL + FTS5 tested live; PostgreSQL driver optional (`psycopg`) | Run live PostgreSQL CI integration suite |
+| Auth, Sessions, RBAC, Scoped API Keys, SecretBox | **IMPLEMENTED AND VERIFIED** | `core/permissions/auth.py`, `server/api/deps.py`, `server/api/v1_routes.py`, `v2_*.py` | **PASS** | `require_scope` & `require_admin` enforced across v1 & v2 endpoints; MFA schema-ready | Add WebAuthn/TOTP MFA enrollment endpoints |
+| Local Filesystem Provider & Dedup | **IMPLEMENTED AND VERIFIED** | `providers/local/provider.py`, `core/storage/service.py` | **PASS** | Tenant-scoped `content_blobs` deduplication (`workspace_id, provider_id, sha256`) | Optional multi-disk tiering daemon |
+| Storage Pools, Deterministic Placement & Replication | **IMPLEMENTED AND VERIFIED** | `core/storage/pools.py`, `server/api/v2_storage_routes.py` | **PASS** | Synchronous replication with rollback/degraded compensation | Add background async replica healer worker |
+| Lifecycle Policies, Dry-Run, Temp GC & Quota | **IMPLEMENTED AND VERIFIED** | `core/lifecycle/policies.py`, `core/lifecycle/gc.py` | **PASS** | Destructive expiration/purge requires `confirm_destructive=true`; preserves failed-delete tracking | Expose cron scheduler UI controls |
+| Workspace Portability (Export & Verified Import) | **IMPLEMENTED AND VERIFIED** | `core/portability/exporter.py`, `server/api/v2_storage_routes.py` | **PASS** | Streams `.tar.gz` with recursive secret redaction, size caps, and per-blob SHA-256 verification | Add cross-engine SQLite-to-PostgreSQL CLI helper |
+| S3-Compatible API Subset (`/s3/*`) | **IMPLEMENTED AND VERIFIED** | `server/api/s3_routes.py` | **PASS** | Subset only (ListV2, Put/Get/Head/Delete/Copy/Multipart) | Run boto3 / rclone / MinIO external interoperability CI |
+| S3 External Storage Provider (`providers/s3`) | **IMPLEMENTED BUT UNVERIFIED** | `providers/s3/provider.py` | **NOT RUN** (no live MinIO/R2 in host env) | Requires live S3/MinIO endpoint | Run against live MinIO container in CI |
+| WebDAV Server (`/dav/*`) | **IMPLEMENTED AND VERIFIED** | `server/api/webdav_routes.py` | **PASS** | Basic DAV level 1 (`OPTIONS`, `PROPFIND`, `GET`, `PUT`, `DELETE`, `MKCOL`) | Test desktop OS Finder/Explorer mounting |
+| Optional Telegram Adapter + TDENC2/TDMP1 | **PARTIALLY IMPLEMENTED** | `providers/telegram/provider.py`, `providers/telegram/tdenc2.py` | **PASS** (TDENC2 vectors, TDMP1, E.164, FLOOD_WAIT); **NOT RUN** (live MTProto) | Interactive QR/OTP login not wired for live sessions | Connect authorized live Telethon session tests |
+| Digital Asset Management & FTS5 Search | **IMPLEMENTED AND VERIFIED** | `core/dam/service.py`, `core/search/service.py`, `server/api/v2_platform_routes.py` | **PASS** | Collections, smart collections, expiring share links, tags, saved searches, duplicate finder, streaming ZIP batch export, FTS5 + operators | Add optional local OCR worker |
+| Bounded Image Engine 2.0 (`/images/*`, `/i/*`) | **IMPLEMENTED AND VERIFIED** | `core/media/images.py`, `server/gateway/routes.py` | **PASS** | Cache-first lookup, named presets (`thumbnail`, `card`, `hero`), fixed WebP fallback | Add optional watermarking preset |
+| Video Range Streaming & HLS (`/videos/*`) | **IMPLEMENTED AND VERIFIED** | `core/media/video.py`, `server/gateway/routes.py` | **PASS** (live FFmpeg MP4 + Range `206`/`416` + HLS + poster) | Software `libx264` CPU preset by default | Add VAAPI/NVENC hardware acceleration flags |
+| Static Websites, Rollback & Domain DNS Verification | **IMPLEMENTED AND VERIFIED** | `core/deployments/sites.py`, `server/gateway/routes.py` | **PASS** | Requires `is_verified = 1` TXT token match; zip-slip guard + atomic versions | Add isolated Git repository build runner |
+| Declarative Workflows & SSRF Protection | **IMPLEMENTED AND VERIFIED** | `core/automation/engine.py`, `server/api/v2_platform_routes.py` | **PASS** | Supports YAML/JSON `on:` syntax, DNS-pinned IP SSRF guard, cycle/idempotency checks | Add UI visual workflow builder tests |
+| Plugin SDK & `reference_webhook` Plugin | **IMPLEMENTED AND VERIFIED** | `plugins/loader.py`, `plugins/reference_webhook/` | **PASS** | Admin-only registration/execution; on-disk `manifest.json` ceiling + scope intersection | Add sample image transform plugin |
+| MCP Server (20 Tools, Stdio & `/v1/mcp`) | **IMPLEMENTED AND VERIFIED** | `server/mcp/server.py`, `server/api/v2_platform_routes.py` | **PASS** | Bounded metadata/reference JSON-RPC 2.0; all 20 tools scope-gated | Test live IDE integration with VS Code / Antigravity |
+| Web Console (`@stowpost/console@2.0.0`) | **IMPLEMENTED AND VERIFIED (build)** | `apps/console/` | **PASS** (`tsc -b && vite build`, `382.26 kB`); **NOT RUN** (Playwright) | Multi-view operations UI + command palette + inspector built cleanly | Run Playwright Chromium/Firefox/WebKit + axe-core |
+| CLI (`apps/cli`), `stowpost doctor`, Python & JS SDKs | **IMPLEMENTED AND VERIFIED** | `apps/cli/main.py`, `packages/sdk-python/`, `packages/sdk-js/` | **PASS** (CLI & Python SDK tested live; JS SDK not run separately) | Streaming uploads/downloads + deep health diagnostics | Run Vitest suite on `@stowpost/sdk` |
+| Docker, Compose, Caddy, K8s | **IMPLEMENTED BUT UNVERIFIED** | `Dockerfile`, `compose.yaml`, `infrastructure/` | **BLOCKED** (`docker` CLI not installed on host) | Validated structurally by inspection only | Execute `docker compose up -d --build` on Docker host |
+| Dynamic App Runtime (Section 12) | **NOT IMPLEMENTED** | N/A | **NOT RUN** | Intentionally deferred behind container isolation requirements | Implement isolated runtime executor |
 
 ---
 
-## 2. Actual Test Execution Summary
+## 2. Actual Test & Security Verification Summary
 
-1. **Upstream `Telegram-Drive` baseline checks:**
-   - `node .\Telegram-Drive\scripts\check-test-policy.cjs` → **PASS**
-   - `node .\Telegram-Drive\scripts\check-rust-formatting.cjs` → **PASS**
-   - `node .\Telegram-Drive\scripts\check-baseline-expiry.cjs` → **PASS**
-   - `cargo test` / Playwright in `Telegram-Drive` → **BLOCKED / NOT RUN** (`cargo`/`rustc` absent on host)
-2. **STOWPOST Console build (`npm run build --prefix .\stowpost\apps\console`):** → **PASS** (`tsc -b && vite build`, `dist/assets/index-Dp1tLYK2.js` 296.82 kB)
-3. **STOWPOST Automated Pytest Suite (`.venv/Scripts/python -m pytest stowpost/tests -v`):** → **PASS (8/8)**
-   - `test_tdenc2_upstream_vectors_compatibility` → **PASS** (verified against `current-envelope.tdenc` & `v3.9.8-envelope.tdenc`)
-   - `test_tdenc2_encrypt_decrypt_roundtrip_and_tamper_rejection` → **PASS**
-   - `test_tdmp1_manifest_and_telegram_constraints` → **PASS**
-   - `test_end_to_end_30_step_acceptance` → **PASS** (full 30-step workflow with live `ffmpeg`, HTTP `206`/`416`, HLS, WebP, temp expiration, site deploy/rollback, restart persistence, backup & isolated restore SHA-256)
-   - `test_cli_and_python_sdk_against_live_server` → **PASS** (live `uvicorn` TCP server)
-   - `test_s3_subset_and_multipart_and_unicode` → **PASS** (zero-byte, Tamil UTF-8 keys, CopyObject, Multipart)
-   - `test_webdav_and_provider_migration_and_zip_slip` → **PASS**
-   - `test_sync_engine_conflicts_and_mass_deletion_guard` → **PASS**
-4. **STOWPOST Local Performance Benchmark (`benchmark_local.py`):** → **PASS** (`metadata_list_p95_ms: 12.28 ms`, `cached_image_p95_ms: 12.47 ms` over 200 seeded objects)
-5. **Docker Compose / Live S3 / Live Telegram / Playwright Cross-Browser:** → **NOT RUN / BLOCKED** (Docker not installed; no external S3 or authorized Telegram session credentials in test env).
+1. **STOWPOST Pytest Suite (`.venv\Scripts\python.exe -m pytest stowpost/tests -v --rootdir=stowpost -c stowpost/pyproject.toml`):** → **PASS (`11/11` passed, `0` failed in `18.91s`)**
+   - Compatibility (`3` tests): `TDENC2` upstream envelope vectors, tamper rejection, `TDMP1` manifest & Telegram limits.
+   - E2E & Integration (`5` v1 tests): 30-step workflow (live FFmpeg HLS + Range `206`/`416`, WebP/AVIF, temp TTL GC, Sites deploy/rollback, restart persistence, backup & SHA-256 isolated restore), CLI + Python SDK against live `uvicorn`, S3 subset/multipart/Tamil UTF-8 keys, WebDAV + streaming provider migration + zip-slip rejection, 3-tree Folder Sync + mass-deletion guard.
+   - FOUNDRY v2.0 Integration (`3` tests): DAM tags/collections/shared collections/duplicates, FTS5 + operator search, batch ZIP export, declarative YAML workflow + SSRF loopback guard, `reference_webhook` permission gating, MCP JSON-RPC 2.0 20 tools, Storage Pools multi-provider placement + replication + tenant-scoped dedup, RBAC viewer/scope denial, verified DNS domain activation, lifecycle dry-run/confirmation, and SHA-256 workspace portability export/import.
+2. **STOWPOST Console Build (`npm run build --prefix .\stowpost\apps\console`):** → **PASS** (`tsc -b && vite build`, `382.26 kB` bundle, `9.13 kB` CSS, exit code `0`).
+3. **STOWPOST Local Benchmark (`benchmark_local.py`):** → **PASS** (`metadata_list_p50_ms: 8.46`, `metadata_list_p95_ms: 12.85`, `cached_image_p50_ms: 6.35`, `cached_image_p95_ms: 7.97` across `200` objects on Windows 11 AMD64, Python `3.12.10`).
+4. **ECC Security Audits:** Two dedicated `ecc-security-auditor` passes (v1.0.0 baseline + v2.0 FOUNDRY modules); all reported CRITICAL/HIGH/MEDIUM/LOW findings were remediated prior to final test/build verification.
+5. **Blocked / Not Run Externally:** Docker Compose (`docker` CLI absent), upstream Rust tests (`cargo`/`rustc` absent), live MinIO/R2, live Telegram MTProto, and Playwright browser matrix.
 
 ---
 
-## 3. Release Preparation Checklist
+## 3. Release Readiness Checklist
 
-- [x] `LICENSE` (`GPL-3.0-only`) and `NOTICE` (preserving Cameron Amer upstream attribution) present
-- [x] Upstream `Telegram-Drive/` and its `$5` supporter system isolated and untouched
-- [x] First-run setup, local storage, API, media, sites, sync, CLI, Python SDK, and backup/restore passing automated tests
-- [ ] Execute `docker compose up -d --build` on a Docker-enabled Linux host
-- [ ] Run Playwright browser suite across Chromium, Firefox, and WebKit
-- [ ] Run 100,000-object scale & k6 load benchmark against PostgreSQL + Valkey + S3 (Profile B/C)
+- [x] `GPL-3.0-only` license & `NOTICE` upstream attribution preserved (`Telegram-Drive/` untouched)
+- [x] ECC security audit remediations verified cleanly with `11/11` pytest PASS & console build PASS
+- [x] Reproducible local benchmark & full acceptance evidence recorded
+- [ ] Run `docker compose up -d --build` on a Docker host (Mode B/C verification)
+- [ ] Run Playwright cross-browser + axe-core accessibility tests

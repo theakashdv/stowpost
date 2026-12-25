@@ -1,4 +1,4 @@
-"""FastAPI dependencies for authentication, workspace isolation, and container access."""
+"""FastAPI dependencies for authentication, RBAC, scope enforcement, and container access."""
 
 from __future__ import annotations
 
@@ -43,7 +43,26 @@ def require_actor(actor: Actor | None = Depends(optional_actor)) -> Actor:
     return actor
 
 
+def require_writer(actor: Actor = Depends(require_actor)) -> Actor:
+    if actor.role == "viewer":
+        raise HTTPException(status_code=403, detail="Write permission denied for viewer role")
+    return actor
+
+
 def require_admin(actor: Actor = Depends(require_actor)) -> Actor:
     if actor.role != "admin":
         raise HTTPException(status_code=403, detail="Administrator role required")
     return actor
+
+
+def require_scope(scope: str, *, write: bool = False):
+    """Dependency enforcing API key scope and RBAC write permissions."""
+
+    def _checker(actor: Actor = Depends(require_actor)) -> Actor:
+        if write and actor.role == "viewer":
+            raise HTTPException(status_code=403, detail="Write permission denied for viewer role")
+        if not actor.has_scope(scope):
+            raise HTTPException(status_code=403, detail=f"Missing required scope: {scope}")
+        return actor
+
+    return _checker
