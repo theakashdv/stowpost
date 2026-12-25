@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>STOWPOST Static Website Integration Example</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 820px; margin: 40px auto; padding: 0 16px; color: #0f172a; }
+      code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; }
+      .card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 16px; margin-bottom: 16px; }
+    </style>
+  </head>
+  <body>
+    <h1>STOWPOST Media &amp; Object Integration</h1>
+    <p>This static website renders optimized images and Range-streamed video served by STOWPOST without embedding permanent API secrets.</p>
+
+    <div class="card">
+      <h2>Optimized Image Delivery</h2>
+      <img id="stowpost-image" src="{{IMAGE_URL}}" alt="STOWPOST hosted sample image" style="max-width: 100%;" />
+    </div>
+
+    <div class="card">
+      <h2>HTTP Range Video Playback</h2>
+      <video id="stowpost-video" src="{{VIDEO_URL}}" controls preload="metadata" style="max-width: 100%;"></video>
+    </div>
+  </body>
+</html>

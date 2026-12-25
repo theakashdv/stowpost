@@ -1,0 +1,72 @@
+services:
+  stowpost-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${STOWPOST_PORT:-8080}:8080"
+    env_file:
+      - .env
+    environment:
+      STOWPOST_HOST: 0.0.0.0
+      STOWPOST_PORT: 8080
+      STOWPOST_DATA_DIR: /data/stowpost
+    volumes:
+      - stowpost_data:/data/stowpost
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  stowpost-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "server.workers.runner"]
+    env_file:
+      - .env
+    environment:
+      STOWPOST_DATA_DIR: /data/stowpost
+    volumes:
+      - stowpost_data:/data/stowpost
+    depends_on:
+      stowpost-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.9-alpine
+    profiles: ["proxy"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - stowpost-api
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["enterprise"]
+    environment:
+      POSTGRES_DB: stowpost
+      POSTGRES_USER: stowpost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    profiles: ["enterprise"]
+    volumes:
+      - valkey_data:/data
+
+volumes:
+  stowpost_data:
+  caddy_data:
+  postgres_data:
+  valkey_data:

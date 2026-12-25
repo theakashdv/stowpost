@@ -1,0 +1,28 @@
+name: STOWPOST CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Build console
+        run: npm --prefix apps/console ci && npm --prefix apps/console run build
+      - name: Run pytest suite
+        run: pytest tests -v
+      - name: Run local benchmark smoke
+        run: python tests/performance/benchmark_local.py

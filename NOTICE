@@ -1,0 +1,40 @@
+STOWPOST
+Open-Source Storage, Media Delivery and Web Hosting Infrastructure
+Copyright (C) 2026 STOWPOST Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, version 3 only (GPL-3.0-only).
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+------------------------------------------------------------------------
+Upstream Attribution & Derived Design Specifications
+------------------------------------------------------------------------
+
+Portions of STOWPOST's architecture, metadata conventions, 3-tree
+synchronization model, TDENC2 encrypted envelope compatibility, and
+TDMP1 multi-part manifest compatibility are derived from or compatible
+with Telegram Drive:
+
+  Telegram Drive
+  Copyright (C) 2026 Cameron Amer
+  License: GNU General Public License v3.0 only (GPL-3.0-only)
+  Source: https://github.com/caamer20/Telegram-Drive
+
+The original Telegram Drive desktop/mobile application and its
+supporter-service remain independent and unmodified in `../Telegram-Drive`.
+STOWPOST does not include proprietary control planes, sponsor loaders,
+or paid supporter entitlements.
+
+------------------------------------------------------------------------
+Third-Party Dependencies
+------------------------------------------------------------------------
+
+Runtime and developer dependencies are licensed under OSI-approved
+licenses (MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0, PSF-2.0,
+MPL-2.0, ISC). Full dependency and license inventories are maintained
+in `docs/DEPENDENCY_INVENTORY.md`.

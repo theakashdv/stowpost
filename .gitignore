@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Console
+apps/console/node_modules/
+apps/console/dist/
+packages/sdk-js/dist/
+*.tsbuildinfo
+
+# Runtime data & secrets
+stowpost_data/
+*.db
+*.db-wal
+*.db-shm
+.env
+secrets/
+*.key
+
+# OS / Editor
+.DS_Store
+Thumbs.db

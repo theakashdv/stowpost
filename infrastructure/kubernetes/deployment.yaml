@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stowpost-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stowpost-api
+  template:
+    metadata:
+      labels:
+        app: stowpost-api
+    spec:
+      containers:
+        - name: api
+          image: stowpost:0.1.0
+          ports:
+            - containerPort: 8080
+          env:
+            - name: STOWPOST_HOST
+              value: "0.0.0.0"
+            - name: STOWPOST_DATA_DIR
+              value: "/data/stowpost"
+          volumeMounts:
+            - name: data
+              mountPath: /data/stowpost
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: stowpost-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stowpost-api
+spec:
+  selector:
+    app: stowpost-api
+  ports:
+    - port: 80
+      targetPort: 8080

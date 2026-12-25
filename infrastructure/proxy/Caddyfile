@@ -1,0 +1,9 @@
+{$STOWPOST_BASE_DOMAIN:localhost} {
+    reverse_proxy stowpost-api:8080
+}
+
+*.{$STOWPOST_SITES_BASE_DOMAIN:sites.localhost} {
+    reverse_proxy stowpost-api:8080 {
+        header_up Host {host}
+    }
+}
