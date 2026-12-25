@@ -20,6 +20,7 @@ from server.api.tus_routes import router as tus_router
 from server.api.v1_routes import router as v1_router
 from server.api.v2_platform_routes import router as v2_platform_router
 from server.api.v2_storage_routes import router as v2_storage_router
+from server.api.v5_console_routes import router as v5_console_router
 from server.api.webdav_routes import router as webdav_router
 from server.gateway.routes import router as gateway_router
 
@@ -61,6 +62,23 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool | No
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "Location",
+            "Upload-Offset",
+            "Upload-Length",
+            "Tus-Resumable",
+            "Tus-Version",
+            "Tus-Extension",
+            "Tus-Max-Size",
+            "Upload-Expires",
+            "X-Stowpost-Object-Id",
+            "X-Stowpost-Upload-Id",
+            "X-Stowpost-Upload-Status",
+            "X-Request-Id",
+            "ETag",
+            "Content-Range",
+            "Accept-Ranges",
+        ],
     )
 
     @app.middleware("http")
@@ -111,6 +129,7 @@ def create_app(config: StowpostConfig | None = None, *, enable_worker: bool | No
     app.include_router(tus_router)
     app.include_router(v2_storage_router)
     app.include_router(v2_platform_router)
+    app.include_router(v5_console_router)
     app.include_router(s3_router)
     app.include_router(webdav_router)
     app.include_router(gateway_router)

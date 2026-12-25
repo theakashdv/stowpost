@@ -87,6 +87,110 @@ export type SectionId =
   | 'keys'
   | 'backups';
 
+export type OperatingMode = 'workspace' | 'desktop' | 'focus';
+
+export type ConsoleAppId =
+  | 'explorer'
+  | 'storage-pools'
+  | 'providers'
+  | 'dam-search'
+  | 'media-player'
+  | 'sites-manager'
+  | 'terminal'
+  | 'code-editor'
+  | 'resource-monitor'
+  | 'process-manager'
+  | 'transfers'
+  | 'workflows-plugins'
+  | 'backups-recovery'
+  | 'sync-manager'
+  | 'api-keys'
+  | 'audit-notifications'
+  | 'settings';
+
+export interface SystemMetricsResp {
+  timestamp: string;
+  platform: string;
+  python: string;
+  cpu: {
+    cpu_count: number | null;
+    load_avg_1m: number | null;
+    process_user_sec: number;
+    process_system_sec: number;
+  };
+  memory: {
+    total_bytes: number | null;
+    available_bytes: number | null;
+    used_bytes: number | null;
+    process_rss_bytes: number | null;
+  };
+  local_disk: {
+    path: string;
+    total_bytes: number;
+    used_bytes: number;
+    free_bytes: number;
+  };
+  application: {
+    http_requests_total: number;
+    active_transfers: number;
+    media_cache_hits: number;
+    media_cache_misses: number;
+    cache_hit_ratio: number | null;
+    active_tus_uploads: number;
+    jobs_by_status: Record<string, number>;
+    providers_by_health: Record<string, number>;
+    storage_by_class: Array<{ storage_class: string; obj_count: number; total_bytes: number }>;
+  };
+}
+
+export interface WorkspaceEventRecord {
+  id: number;
+  workspace_id: string;
+  event_type: string;
+  resource_type: string;
+  resource_id: string;
+  summary: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface TusUploadRecord {
+  id: string;
+  bucket_id: string;
+  object_key: string;
+  mime_type: string;
+  storage_class: string;
+  upload_length: number;
+  upload_offset: number;
+  status: string;
+  finalized_object_id?: string | null;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemberWorkspace {
+  id: string;
+  slug: string;
+  name: string;
+  quota_bytes: number;
+  used_bytes: number;
+  member_role?: string;
+  created_at: string;
+}
+
+export interface ObjectVersionRecord {
+  id: string;
+  object_id: string;
+  version_number: number;
+  size_bytes: number;
+  sha256: string;
+  etag: string;
+  mime_type: string;
+  is_current: number | boolean;
+  created_at: string;
+}
+
 export interface HealthResp {
   status: string;
   version: string;
@@ -146,6 +250,13 @@ export interface StorageProvider {
   health_detail?: string | null;
   last_checked_at?: string | null;
   created_at: string;
+}
+
+export interface TelegramDialog {
+  peer_id: string;
+  title: string;
+  kind: string;
+  username?: string | null;
 }
 
 export interface ObjectLocation {

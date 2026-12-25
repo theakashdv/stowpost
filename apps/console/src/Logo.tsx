@@ -19,7 +19,7 @@ export function StowpostLogo() {
       </svg>
       <div className="brand-text">
         <span className="brand-wordmark">STOWPOST</span>
-        <span className="brand-edition">FOUNDRY v2.0</span>
+        <span className="brand-edition">CONSOLE V5.0</span>
       </div>
     </div>
   );

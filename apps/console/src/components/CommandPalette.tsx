@@ -1,78 +1,60 @@
 import { useQuery } from '@tanstack/react-query';
+import { Command as Cmdk } from 'cmdk';
+import { AlertTriangle, Search, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import {
-  ArrowRight,
-  Command,
-  FileSearch,
-  RefreshCw,
-  Search,
-  SunMoon,
-  X,
-} from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, asArray, formatBytes, SectionId, StorageObject } from '../api';
-
-export interface PaletteNavItem {
-  id: SectionId;
-  label: string;
-  keywords: string;
-}
+  apiFetch,
+  asArray,
+  ConsoleAppId,
+  formatBytes,
+  OperatingMode,
+  StorageObject,
+} from '../api';
+import { CONSOLE_APP_REGISTRY } from '../registry/appRegistry';
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  navItems: PaletteNavItem[];
-  onNavigate: (section: SectionId) => void;
+  onLaunchApp: (appId: ConsoleAppId, opts?: { props?: Record<string, unknown>; newInstance?: boolean }) => void;
   onInspectObject: (obj: StorageObject) => void;
   onOpenSearchInDam: (query: string) => void;
+  onSwitchMode: (mode: OperatingMode) => void;
   onToggleTheme: () => void;
-  onRefreshAll: () => void;
   onReconcileQuota: () => void;
-  onExportPortability: () => void;
+  onRunGc: () => void;
+  onResetLayout: () => void;
 }
-
-interface PaletteEntry {
-  key: string;
-  group: 'Navigation' | 'Actions' | 'Object Search';
-  title: string;
-  subtitle?: string;
-  badge?: string;
-  onRun: () => void;
-}
-
-const OPERATORS = ['mime:image/*', 'class:WARM', 'tag:', 'ext:pdf', 'size:>1048576', 'sha:'];
 
 export function CommandPalette({
   open,
   onClose,
-  navItems,
-  onNavigate,
+  onLaunchApp,
   onInspectObject,
   onOpenSearchInDam,
+  onSwitchMode,
   onToggleTheme,
-  onRefreshAll,
   onReconcileQuota,
-  onExportPortability,
+  onRunGc,
+  onResetLayout,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    detail: string;
+    run: () => void;
+  } | null>(null);
 
   useEffect(() => {
     if (!open) {
       setQuery('');
       setDebouncedQuery('');
-      setActiveIndex(0);
-      return;
+      setPendingConfirm(null);
     }
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 10);
-    return () => window.clearTimeout(timer);
   }, [open]);
 
   useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 200);
+    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 180);
     return () => window.clearTimeout(t);
   }, [query]);
 
@@ -83,279 +65,239 @@ export function CommandPalette({
         return await apiFetch<StorageObject[] | { items: StorageObject[] }>(
           `/v1/search?q=${encodeURIComponent(debouncedQuery)}&limit=8`
         );
-      } catch (err) {
-        // Fallback to /v1/objects?q=... if /v1/search is unavailable on older nodes
-        if (err instanceof Error && err.message.startsWith('404')) {
-          return apiFetch<{ items: StorageObject[] }>(
-            `/v1/objects?q=${encodeURIComponent(debouncedQuery)}&limit=8`
-          );
-        }
-        throw err;
+      } catch {
+        return apiFetch<{ items: StorageObject[] }>(
+          `/v1/objects?q=${encodeURIComponent(debouncedQuery)}&limit=8`
+        );
       }
     },
     enabled: open && debouncedQuery.length >= 2,
     retry: false,
   });
 
-  const entries = useMemo<PaletteEntry[]>(() => {
-    const q = query.trim().toLowerCase();
-    const list: PaletteEntry[] = [];
-
-    const objects = asArray(searchQuery.data);
-    if (debouncedQuery.length >= 2) {
-      for (const obj of objects) {
-        list.push({
-          key: `obj:${obj.id}`,
-          group: 'Object Search',
-          title: obj.object_key,
-          subtitle: `${obj.mime_type} · ${formatBytes(obj.size_bytes)} · ${obj.id.slice(0, 8)}`,
-          badge: obj.storage_class,
-          onRun: () => {
-            onInspectObject(obj);
-            onClose();
-          },
-        });
-      }
-      list.push({
-        key: `dam-search:${debouncedQuery}`,
-        group: 'Object Search',
-        title: `Search "${debouncedQuery}" in DAM & Search`,
-        subtitle: 'Open full operator search results',
-        badge: 'Search',
-        onRun: () => {
-          onOpenSearchInDam(debouncedQuery);
-          onClose();
-        },
-      });
-    }
-
-    for (const nav of navItems) {
-      if (!q || nav.label.toLowerCase().includes(q) || nav.keywords.toLowerCase().includes(q)) {
-        list.push({
-          key: `nav:${nav.id}`,
-          group: 'Navigation',
-          title: nav.label,
-          subtitle: `Go to ${nav.label}`,
-          badge: 'View',
-          onRun: () => {
-            onNavigate(nav.id);
-            onClose();
-          },
-        });
-      }
-    }
-
-    const actions: PaletteEntry[] = [
-      {
-        key: 'act:theme',
-        group: 'Actions',
-        title: 'Toggle Dark / Light Theme',
-        subtitle: 'Switch console color scheme',
-        badge: 'Action',
-        onRun: () => {
-          onToggleTheme();
-          onClose();
-        },
-      },
-      {
-        key: 'act:refresh',
-        group: 'Actions',
-        title: 'Refresh All Queries',
-        subtitle: 'Re-fetch node, storage, and job state',
-        badge: 'Action',
-        onRun: () => {
-          onRefreshAll();
-          onClose();
-        },
-      },
-      {
-        key: 'act:reconcile',
-        group: 'Actions',
-        title: 'Reconcile Workspace Quota',
-        subtitle: 'POST /v1/workspaces/reconcile-quota',
-        badge: 'Diagnostics',
-        onRun: () => {
-          onReconcileQuota();
-          onClose();
-        },
-      },
-      {
-        key: 'act:export',
-        group: 'Actions',
-        title: 'Export Portability Archive',
-        subtitle: 'Download workspace portability bundle',
-        badge: 'Diagnostics',
-        onRun: () => {
-          onExportPortability();
-          onClose();
-        },
-      },
-    ];
-
-    for (const act of actions) {
-      if (!q || act.title.toLowerCase().includes(q) || (act.subtitle || '').toLowerCase().includes(q)) {
-        list.push(act);
-      }
-    }
-
-    return list;
-  }, [
-    query,
-    debouncedQuery,
-    searchQuery.data,
-    navItems,
-    onNavigate,
-    onInspectObject,
-    onOpenSearchInDam,
-    onToggleTheme,
-    onRefreshAll,
-    onReconcileQuota,
-    onExportPortability,
-    onClose,
-  ]);
-
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [entries.length, query]);
-
   if (!open) return null;
 
-  const grouped = new Map<string, Array<PaletteEntry & { flatIndex: number }>>();
-  entries.forEach((entry, idx) => {
-    const arr = grouped.get(entry.group) || [];
-    arr.push({ ...entry, flatIndex: idx });
-    grouped.set(entry.group, arr);
-  });
+  const objects = asArray(searchQuery.data);
 
   return (
     <div
-      className="modal-backdrop"
-      role="presentation"
+      className="palette-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Global Command Palette"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div
-        className="command-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Command palette"
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            onClose();
-          } else if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            setActiveIndex((i) => (entries.length ? (i + 1) % entries.length : 0));
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            setActiveIndex((i) => (entries.length ? (i - 1 + entries.length) % entries.length : 0));
-          } else if (e.key === 'Enter' && entries[activeIndex]) {
-            e.preventDefault();
-            entries[activeIndex].onRun();
-          }
-        }}
-      >
-        <div className="command-input-wrap">
-          <Search size={16} aria-hidden="true" className="muted" />
-          <input
-            ref={inputRef}
-            className="command-input"
-            aria-label="Search commands or objects using operators"
-            placeholder="Jump to view, run action, or search (mime:, class:, tag:, ext:, size:, sha:)..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close command palette">
-            <X size={14} /> Esc
-          </button>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            gap: 6,
-            flexWrap: 'wrap',
-            padding: '8px 14px',
-            borderBottom: '1px solid var(--border)',
-            background: 'var(--bg-subtle)',
-          }}
-        >
-          <span className="muted" style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <Command size={12} /> Operators:
-          </span>
-          {OPERATORS.map((op) => (
-            <button
-              key={op}
-              type="button"
-              className="chip-btn mono"
-              onClick={() => {
-                setQuery((prev) => (prev ? `${prev.trim()} ${op}` : op));
-                inputRef.current?.focus();
-              }}
-            >
-              {op}
-            </button>
-          ))}
-        </div>
-
-        <div className="command-list" role="listbox" aria-label="Command palette results">
-          {searchQuery.isFetching && debouncedQuery.length >= 2 && (
-            <div className="muted" style={{ padding: '6px 10px', fontSize: 12 }}>
-              Searching objects...
+      <div className="palette-dialog">
+        {pendingConfirm ? (
+          <div style={{ padding: 14 }}>
+            <div className="row-actions" style={{ marginBottom: 8 }}>
+              <AlertTriangle size={16} style={{ color: 'var(--warn)' }} />
+              <strong>Confirm Operational Command: {pendingConfirm.title}</strong>
             </div>
-          )}
-          {searchQuery.isError && debouncedQuery.length >= 2 && (
-            <div style={{ padding: '6px 10px', fontSize: 12, color: 'var(--danger)' }}>
-              Search error: {searchQuery.error instanceof Error ? searchQuery.error.message : 'Failed'}
+            <p className="muted" style={{ margin: '0 0 12px' }}>
+              {pendingConfirm.detail}
+            </p>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  pendingConfirm.run();
+                  setPendingConfirm(null);
+                  onClose();
+                }}
+              >
+                Confirm Execute
+              </button>
+              <button type="button" className="btn" onClick={() => setPendingConfirm(null)}>
+                Cancel
+              </button>
             </div>
-          )}
+          </div>
+        ) : (
+          <Cmdk label="Command Palette" shouldFilter>
+            <div className="palette-input-row">
+              <Search size={15} className="muted" />
+              <Cmdk.Input
+                autoFocus
+                className="palette-input"
+                placeholder="Search applications, files, operators (mime:image/*), or commands..."
+                value={query}
+                onValueChange={setQuery}
+              />
+              <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close palette">
+                <X size={12} />
+              </button>
+            </div>
 
-          {entries.length === 0 ? (
-            <div className="muted" style={{ padding: 16 }}>
-              No matching views, actions, or objects.
-            </div>
-          ) : (
-            Array.from(grouped.entries()).map(([group, items]) => (
-              <div key={group}>
-                <div className="command-section-title">{group}</div>
-                {items.map((item) => (
-                  <button
-                    key={item.key}
-                    type="button"
-                    role="option"
-                    aria-selected={activeIndex === item.flatIndex}
-                    data-active={activeIndex === item.flatIndex}
-                    className="command-item"
-                    onMouseEnter={() => setActiveIndex(item.flatIndex)}
-                    onClick={item.onRun}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                      {item.group === 'Object Search' ? (
-                        <FileSearch size={15} className="muted" />
-                      ) : item.group === 'Actions' ? (
-                        item.key === 'act:theme' ? <SunMoon size={15} className="muted" /> : <RefreshCw size={15} className="muted" />
-                      ) : (
-                        <ArrowRight size={15} className="muted" />
-                      )}
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {item.title}
+            <Cmdk.List className="palette-list">
+              <Cmdk.Empty className="muted" style={{ padding: '12px 10px' }}>
+                No matching application, resource, or command.
+              </Cmdk.Empty>
+
+              {debouncedQuery.length >= 2 && (
+                <Cmdk.Group heading="Object Search" className="palette-group-title">
+                  {objects.map((obj) => (
+                    <Cmdk.Item
+                      key={`obj-${obj.id}`}
+                      value={`${obj.object_key} ${obj.mime_type} ${obj.storage_class} ${debouncedQuery}`}
+                      className="palette-item"
+                      onSelect={() => {
+                        onInspectObject(obj);
+                        onClose();
+                      }}
+                    >
+                      <div>
+                        <div className="mono" style={{ fontSize: 12 }}>
+                          {obj.object_key}
                         </div>
-                        {item.subtitle && (
-                          <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {item.subtitle}
-                          </div>
-                        )}
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {obj.mime_type} · {formatBytes(obj.size_bytes)} · {obj.id.slice(0, 8)}
+                        </div>
+                      </div>
+                      <span className="badge badge-cobalt">{obj.storage_class}</span>
+                    </Cmdk.Item>
+                  ))}
+                  <Cmdk.Item
+                    value={`search-dam ${debouncedQuery}`}
+                    className="palette-item"
+                    onSelect={() => {
+                      onOpenSearchInDam(debouncedQuery);
+                      onClose();
+                    }}
+                  >
+                    <span>Search "{debouncedQuery}" in DAM &amp; Operator Search</span>
+                    <span className="badge">Search</span>
+                  </Cmdk.Item>
+                </Cmdk.Group>
+              )}
+
+              <Cmdk.Group heading="Applications" className="palette-group-title">
+                {CONSOLE_APP_REGISTRY.map((app) => (
+                  <Cmdk.Item
+                    key={app.id}
+                    value={`${app.title} ${app.category} ${app.keywords}`}
+                    className="palette-item"
+                    onSelect={() => {
+                      onLaunchApp(app.id);
+                      onClose();
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 12 }}>{app.title}</div>
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        {app.description}
                       </div>
                     </div>
-                    {item.badge && <span className="badge">{item.badge}</span>}
-                  </button>
+                    <span className="badge">{app.category}</span>
+                  </Cmdk.Item>
                 ))}
-              </div>
-            ))
-          )}
-        </div>
+              </Cmdk.Group>
+
+              <Cmdk.Group heading="Workspace & Operations" className="palette-group-title">
+                <Cmdk.Item
+                  value="open second file explorer dual window"
+                  className="palette-item"
+                  onSelect={() => {
+                    onLaunchApp('explorer', { newInstance: true });
+                    onClose();
+                  }}
+                >
+                  <span>Open Second File Explorer Window</span>
+                  <span className="badge">Window</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="mode workspace"
+                  className="palette-item"
+                  onSelect={() => {
+                    onSwitchMode('workspace');
+                    onClose();
+                  }}
+                >
+                  <span>Switch to Workspace Mode (Docked Panels)</span>
+                  <span className="badge">Mode</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="mode desktop floating windows"
+                  className="palette-item"
+                  onSelect={() => {
+                    onSwitchMode('desktop');
+                    onClose();
+                  }}
+                >
+                  <span>Switch to Desktop Mode (Floating Windows)</span>
+                  <span className="badge">Mode</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="mode focus distraction free"
+                  className="palette-item"
+                  onSelect={() => {
+                    onSwitchMode('focus');
+                    onClose();
+                  }}
+                >
+                  <span>Switch to Focus Mode</span>
+                  <span className="badge">Mode</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="toggle theme light dark"
+                  className="palette-item"
+                  onSelect={() => {
+                    onToggleTheme();
+                    onClose();
+                  }}
+                >
+                  <span>Toggle Light / Dark Theme</span>
+                  <span className="badge">Theme</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="reconcile workspace quota calculate bytes"
+                  className="palette-item"
+                  onSelect={() =>
+                    setPendingConfirm({
+                      title: 'Reconcile Workspace Quota',
+                      detail: 'Recalculates workspaces.used_bytes from active non-deleted objects.',
+                      run: onReconcileQuota,
+                    })
+                  }
+                >
+                  <span>Reconcile Workspace Storage Quota</span>
+                  <span className="badge badge-warn">Confirm</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="collect expired temporary objects garbage collection"
+                  className="palette-item"
+                  onSelect={() =>
+                    setPendingConfirm({
+                      title: 'Run Temporary Storage GC',
+                      detail: 'Immediately deletes expired temporary objects and stale Tus/multipart sessions.',
+                      run: onRunGc,
+                    })
+                  }
+                >
+                  <span>Collect Expired Temporary Files (GC)</span>
+                  <span className="badge badge-warn">Confirm</span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="reset workspace window layout"
+                  className="palette-item"
+                  onSelect={() =>
+                    setPendingConfirm({
+                      title: 'Reset Saved Window Layout',
+                      detail: 'Restores default Workspace panels and window arrangement.',
+                      run: onResetLayout,
+                    })
+                  }
+                >
+                  <span>Reset Window Layout to Default</span>
+                  <span className="badge">Layout</span>
+                </Cmdk.Item>
+              </Cmdk.Group>
+            </Cmdk.List>
+          </Cmdk>
+        )}
       </div>
     </div>
   );

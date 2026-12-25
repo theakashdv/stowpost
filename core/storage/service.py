@@ -196,9 +196,14 @@ class StorageService:
 
         chosen_class = storage_class or bucket["storage_class"]
         StorageClass(chosen_class)
-        chosen_provider_id = provider_id or self.providers.resolve_for_storage_class(
-            workspace_id, chosen_class, bucket["default_provider_id"]
-        )
+        if provider_id:
+            chosen_provider_id = provider_id
+        elif storage_class and storage_class != bucket["storage_class"]:
+            chosen_provider_id = self.providers.resolve_for_storage_class(
+                workspace_id, chosen_class, bucket["default_provider_id"]
+            )
+        else:
+            chosen_provider_id = bucket["default_provider_id"]
         provider = self.providers.get_provider(chosen_provider_id, workspace_id)
 
         object_id = str(uuid.uuid4())

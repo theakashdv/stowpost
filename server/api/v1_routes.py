@@ -20,6 +20,7 @@ from core.metadata.db import utcnow_iso
 from core.permissions.auth import Actor, hash_password, sha256_hex
 from core.storage.base import (
     ObjectNotFoundError,
+    ProviderRateLimitError,
     ProviderUnavailableError,
     StorageClass,
     VersionConflictError,
@@ -27,7 +28,7 @@ from core.storage.base import (
 from core.storage.service import normalize_object_key
 from providers.local.provider import LocalStorageProvider
 from providers.s3.provider import S3StorageProvider
-from providers.telegram.provider import TelegramStorageProvider, normalize_phone_number
+from providers.telegram.provider import TelegramStorageProvider, normalize_peer_target, normalize_phone_number
 from server.api.deps import get_container, require_actor, require_admin, require_scope, require_writer
 from server.api.state import AppContainer
 from server.gateway.routes import stream_object_delivery_response
@@ -74,6 +75,28 @@ class ProviderCreateRequest(BaseModel):
     storage_class_default: str = "WARM"
     config: dict[str, object] = Field(default_factory=dict)
     secrets: dict[str, object] = Field(default_factory=dict)
+    telegram_auth_challenge_id: str | None = None
+
+
+class ProviderUpdateRequest(BaseModel):
+    name: str | None = None
+    storage_class_default: str | None = None
+    is_enabled: bool | None = None
+    config: dict[str, object] | None = None
+    secrets: dict[str, object] | None = None
+    telegram_auth_challenge_id: str | None = None
+
+
+class TelegramAuthStartRequest(BaseModel):
+    api_id: int
+    api_hash: str
+    phone: str
+
+
+class TelegramAuthVerifyRequest(BaseModel):
+    challenge_id: str
+    code: str | None = None
+    password: str | None = None
 
 
 class BucketCreateRequest(BaseModel):
@@ -84,6 +107,12 @@ class BucketCreateRequest(BaseModel):
     default_provider_id: str | None = None
     quota_bytes: int | None = None
     versioning_enabled: bool = True
+
+
+class BucketUpdateRequest(BaseModel):
+    default_provider_id: str | None = None
+    visibility: str | None = None
+    storage_class: str | None = None
 
 
 class SignedUrlRequest(BaseModel):
@@ -384,6 +413,10 @@ async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(re
     StorageClass(body.storage_class_default)
 
     cfg = dict(body.config)
+    secret_payload = dict(body.secrets)
+    initial_health_status = "unknown"
+    initial_health_detail: str | None = None
+
     if kind == "local":
         requested_root = cfg.get("root_dir")
         if requested_root and actor.role != "admin":
@@ -399,11 +432,25 @@ async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(re
             raise HTTPException(status_code=400, detail="S3/R2 providers require endpoint_url and bucket")
         caps = S3StorageProvider.CAPABILITIES.to_dict()
     elif kind == "telegram":
-        if cfg.get("phone"):
+        if body.telegram_auth_challenge_id:
+            try:
+                api_id, api_hash, phone, session_string = c.telegram_auth.consume_authorized(
+                    body.telegram_auth_challenge_id
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            cfg["api_id"] = api_id
+            cfg["phone"] = phone
+            secret_payload["api_hash"] = api_hash
+            secret_payload["session_string"] = session_string
+            initial_health_status = "healthy"
+            initial_health_detail = f"Authenticated via Telegram OTP -> peer {normalize_peer_target(str(cfg.get('peer_id') or 'me'))}"
+        elif cfg.get("phone"):
             try:
                 cfg["phone"] = normalize_phone_number(str(cfg["phone"]))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+        cfg["peer_id"] = normalize_peer_target(str(cfg.get("peer_id") or "me"))
         caps = TelegramStorageProvider(
             allow_public_serving=bool(cfg.get("allow_public_serving", False))
         ).capabilities.to_dict()
@@ -412,18 +459,230 @@ async def create_provider(body: ProviderCreateRequest, actor: Actor = Depends(re
 
     pid = str(uuid.uuid4())
     now = utcnow_iso()
-    sealed = c.secrets.seal(body.secrets) if body.secrets else None
+    sealed = c.secrets.seal(secret_payload) if secret_payload else None
     with c.db.transaction() as conn:
         conn.execute(
             """
             INSERT INTO storage_providers
-            (id, workspace_id, name, kind, storage_class_default, config_json, encrypted_secrets, capabilities_json, is_enabled, health_status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', ?, ?)
+            (id, workspace_id, name, kind, storage_class_default, config_json, encrypted_secrets, capabilities_json, is_enabled, health_status, health_detail, last_checked_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             """,
-            (pid, actor.workspace_id, body.name.strip(), kind, body.storage_class_default, json.dumps(cfg), sealed, json.dumps(caps), now, now),
+            (
+                pid,
+                actor.workspace_id,
+                body.name.strip(),
+                kind,
+                body.storage_class_default,
+                json.dumps(cfg),
+                sealed,
+                json.dumps(caps),
+                initial_health_status,
+                initial_health_detail,
+                now if initial_health_detail else None,
+                now,
+                now,
+            ),
         )
     _audit(c, actor, "provider.create", "storage_provider", pid, {"kind": kind})
-    return {"id": pid, "name": body.name.strip(), "kind": kind, "capabilities": caps, "config": cfg, "created_at": now}
+    return {
+        "id": pid,
+        "name": body.name.strip(),
+        "kind": kind,
+        "storage_class_default": body.storage_class_default,
+        "capabilities": caps,
+        "config": cfg,
+        "health_status": initial_health_status,
+        "health_detail": initial_health_detail,
+        "created_at": now,
+    }
+
+
+@router.post("/providers/telegram/auth/start")
+async def start_telegram_auth(
+    body: TelegramAuthStartRequest,
+    actor: Actor = Depends(require_scope("providers:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    try:
+        return await c.telegram_auth.start_auth(
+            api_id=body.api_id,
+            api_hash=body.api_hash,
+            phone=body.phone,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ProviderRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProviderUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@router.post("/providers/telegram/auth/verify")
+async def verify_telegram_auth(
+    body: TelegramAuthVerifyRequest,
+    actor: Actor = Depends(require_scope("providers:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    try:
+        return await c.telegram_auth.verify_auth(
+            challenge_id=body.challenge_id,
+            code=body.code,
+            password=body.password,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ProviderRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProviderUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@router.get("/providers/{provider_id}/telegram/channels")
+async def list_provider_telegram_channels(
+    provider_id: str,
+    actor: Actor = Depends(require_scope("providers:read")),
+    c: AppContainer = Depends(get_container),
+):
+    with c.db.read() as conn:
+        row = conn.execute(
+            "SELECT * FROM storage_providers WHERE id = ? AND workspace_id = ?",
+            (provider_id, actor.workspace_id),
+        ).fetchone()
+    if not row or row["kind"] != "telegram":
+        raise HTTPException(status_code=404, detail="Telegram provider not found")
+    cfg = json.loads(row["config_json"])
+    creds = c.secrets.unseal(row["encrypted_secrets"]) if row["encrypted_secrets"] else {}
+    api_id = cfg.get("api_id")
+    api_hash = str(creds.get("api_hash", ""))
+    session_string = str(creds.get("session_string", ""))
+    if not api_id or not api_hash or not session_string:
+        raise HTTPException(status_code=400, detail="Provider has no authenticated Telegram session")
+    try:
+        dialogs = await c.telegram_auth.list_provider_dialogs(
+            api_id=int(api_id), api_hash=api_hash, session_string=session_string
+        )
+        return {"provider_id": provider_id, "current_peer_id": cfg.get("peer_id", "me"), "dialogs": dialogs}
+    except ProviderRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProviderUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@router.patch("/providers/{provider_id}")
+async def update_provider(
+    provider_id: str,
+    body: ProviderUpdateRequest,
+    actor: Actor = Depends(require_scope("providers:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    with c.db.read() as conn:
+        row = conn.execute(
+            "SELECT * FROM storage_providers WHERE id = ? AND workspace_id = ?",
+            (provider_id, actor.workspace_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    cfg = json.loads(row["config_json"])
+    existing_secrets = c.secrets.unseal(row["encrypted_secrets"]) if row["encrypted_secrets"] else {}
+    caps = json.loads(row["capabilities_json"])
+
+    new_name = body.name.strip() if body.name is not None else row["name"]
+    new_class = body.storage_class_default or row["storage_class_default"]
+    StorageClass(new_class)
+    new_enabled = int(body.is_enabled) if body.is_enabled is not None else int(row["is_enabled"])
+
+    if body.config:
+        cfg.update(body.config)
+    if body.secrets:
+        existing_secrets.update(body.secrets)
+
+    if row["kind"] == "telegram":
+        if body.telegram_auth_challenge_id:
+            try:
+                api_id, api_hash, phone, session_string = c.telegram_auth.consume_authorized(
+                    body.telegram_auth_challenge_id
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            cfg["api_id"] = api_id
+            cfg["phone"] = phone
+            existing_secrets["api_hash"] = api_hash
+            existing_secrets["session_string"] = session_string
+        cfg["peer_id"] = normalize_peer_target(str(cfg.get("peer_id") or "me"))
+        caps = TelegramStorageProvider(
+            allow_public_serving=bool(cfg.get("allow_public_serving", False))
+        ).capabilities.to_dict()
+
+    now = utcnow_iso()
+    sealed = c.secrets.seal(existing_secrets) if existing_secrets else None
+    with c.db.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE storage_providers
+            SET name = ?, storage_class_default = ?, is_enabled = ?, config_json = ?, encrypted_secrets = ?, capabilities_json = ?, updated_at = ?
+            WHERE id = ? AND workspace_id = ?
+            """,
+            (new_name, new_class, new_enabled, json.dumps(cfg), sealed, json.dumps(caps), now, provider_id, actor.workspace_id),
+        )
+    _audit(c, actor, "provider.update", "storage_provider", provider_id, {"kind": row["kind"]})
+    return {
+        "id": provider_id,
+        "name": new_name,
+        "kind": row["kind"],
+        "storage_class_default": new_class,
+        "is_enabled": bool(new_enabled),
+        "config": cfg,
+        "capabilities": caps,
+    }
+
+
+@router.delete("/providers/{provider_id}")
+async def delete_provider(
+    provider_id: str,
+    actor: Actor = Depends(require_scope("providers:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    with c.db.read() as conn:
+        row = conn.execute(
+            "SELECT id, name, kind FROM storage_providers WHERE id = ? AND workspace_id = ?",
+            (provider_id, actor.workspace_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        bucket_refs = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM buckets WHERE workspace_id = ? AND default_provider_id = ?",
+            (actor.workspace_id, provider_id),
+        ).fetchone()["cnt"]
+        sole_copy_count = conn.execute(
+            """
+            SELECT COUNT(DISTINCT ol.object_id) AS cnt
+            FROM object_locations ol
+            JOIN objects o ON o.id = ol.object_id
+            WHERE ol.provider_id = ? AND ol.status = 'active' AND o.is_deleted = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM object_locations other
+                  WHERE other.object_id = ol.object_id
+                    AND other.version_id = ol.version_id
+                    AND other.status = 'active'
+                    AND other.provider_id != ?
+              )
+            """,
+            (provider_id, provider_id),
+        ).fetchone()["cnt"]
+    if bucket_refs > 0 or sole_copy_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot remove '{row['name']}': {bucket_refs} bucket(s) default to it and "
+                f"{sole_copy_count} object(s) hold their only active replica on this provider. Migrate first."
+            ),
+        )
+    with c.db.transaction() as conn:
+        conn.execute("DELETE FROM object_locations WHERE provider_id = ?", (provider_id,))
+        conn.execute("DELETE FROM storage_providers WHERE id = ? AND workspace_id = ?", (provider_id, actor.workspace_id))
+    _audit(c, actor, "provider.delete", "storage_provider", provider_id, {"name": row["name"]})
+    return {"deleted": True, "provider_id": provider_id}
 
 
 @router.get("/providers")
@@ -501,6 +760,93 @@ async def create_bucket(body: BucketCreateRequest, actor: Actor = Depends(requir
         raise
 
 
+@router.patch("/buckets/{bucket_id}")
+async def update_bucket(
+    bucket_id: str,
+    body: BucketUpdateRequest,
+    actor: Actor = Depends(require_scope("buckets:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    with c.db.read() as conn:
+        existing = conn.execute(
+            "SELECT * FROM buckets WHERE id = ? AND workspace_id = ?", (bucket_id, actor.workspace_id)
+        ).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Bucket not found")
+
+    new_provider = body.default_provider_id or existing["default_provider_id"]
+    new_vis = body.visibility or existing["visibility"]
+    new_class = body.storage_class or existing["storage_class"]
+    if new_vis not in ("public", "private"):
+        raise HTTPException(status_code=400, detail="Visibility must be 'public' or 'private'")
+    StorageClass(new_class)
+
+    with c.db.read() as conn:
+        prow = conn.execute(
+            "SELECT id, is_enabled FROM storage_providers WHERE id = ? AND workspace_id = ?",
+            (new_provider, actor.workspace_id),
+        ).fetchone()
+        if not prow or not prow["is_enabled"]:
+            raise HTTPException(status_code=400, detail="Selected target provider is unavailable")
+
+    now = utcnow_iso()
+    with c.db.transaction() as conn:
+        conn.execute(
+            "UPDATE buckets SET default_provider_id = ?, visibility = ?, storage_class = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+            (new_provider, new_vis, new_class, now, bucket_id, actor.workspace_id),
+        )
+    _audit(c, actor, "bucket.update", "bucket", bucket_id, {"default_provider_id": new_provider, "visibility": new_vis})
+    return {
+        "id": bucket_id,
+        "default_provider_id": new_provider,
+        "visibility": new_vis,
+        "storage_class": new_class,
+        "updated_at": now,
+    }
+
+
+@router.post("/buckets/{bucket_id}/migrate")
+async def migrate_bucket_objects(
+    bucket_id: str,
+    body: MigrateObjectRequest,
+    actor: Actor = Depends(require_scope("objects:write", write=True)),
+    c: AppContainer = Depends(get_container),
+):
+    with c.db.read() as conn:
+        bucket = conn.execute(
+            "SELECT id FROM buckets WHERE id = ? AND workspace_id = ?", (bucket_id, actor.workspace_id)
+        ).fetchone()
+        if not bucket:
+            raise HTTPException(status_code=404, detail="Bucket not found")
+        obj_rows = conn.execute(
+            "SELECT id, object_key FROM objects WHERE bucket_id = ? AND workspace_id = ? AND is_deleted = 0",
+            (bucket_id, actor.workspace_id),
+        ).fetchall()
+
+    migrated: list[str] = []
+    failed: list[dict[str, str]] = []
+    for row in obj_rows:
+        try:
+            await c.storage.migrate_object_provider(
+                workspace_id=actor.workspace_id,
+                object_id=row["id"],
+                target_provider_id=body.target_provider_id,
+                keep_source=body.keep_source,
+            )
+            migrated.append(row["id"])
+        except Exception as exc:
+            failed.append({"object_id": row["id"], "object_key": row["object_key"], "error": str(exc)})
+    _audit(
+        c,
+        actor,
+        "bucket.migrate",
+        "bucket",
+        bucket_id,
+        {"target_provider_id": body.target_provider_id, "migrated_count": len(migrated), "failed_count": len(failed)},
+    )
+    return {"bucket_id": bucket_id, "migrated_count": len(migrated), "failed": failed}
+
+
 @router.get("/buckets")
 async def list_buckets(actor: Actor = Depends(require_scope("buckets:read")), c: AppContainer = Depends(get_container)):
     with c.db.read() as conn:
@@ -550,6 +896,7 @@ async def upload_object(
         )
         c.images.invalidate_object(str(record["id"]))
         _audit(c, actor, "object.upload", "object", str(record["id"]))
+        c.events.publish(actor.workspace_id, "object.uploaded", "object", str(record["id"]), f"Uploaded {record['object_key']}")
         return record
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -735,6 +1082,7 @@ async def delete_object(object_id: str, actor: Actor = Depends(require_scope("ob
         c.storage.soft_delete_object(actor.workspace_id, object_id)
         c.images.invalidate_object(object_id)
         _audit(c, actor, "object.delete", "object", object_id)
+        c.events.publish(actor.workspace_id, "object.deleted", "object", object_id, f"Moved object {object_id[:8]} to trash")
         return {"status": "deleted", "id": object_id}
     except ObjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -1015,6 +1363,7 @@ async def deploy_site_zip(
             lambda: c.sites.deploy_zip(workspace_id=actor.workspace_id, site_id=site_id, zip_bytes=data, source_type="zip")
         )
         _audit(c, actor, "site.deploy", "deployment", str(dep["id"]))
+        c.events.publish(actor.workspace_id, "site.deployed", "deployment", str(dep["id"]), f"Deployed v{dep['version_number']}")
         return dep
     except DeploymentError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1184,7 +1533,9 @@ async def get_usage(actor: Actor = Depends(require_actor), c: AppContainer = Dep
 
 @router.post("/backups")
 async def create_backup(actor: Actor = Depends(require_writer), c: AppContainer = Depends(get_container)):
-    return await c.backups.create_backup(actor.workspace_id)
+    res = await c.backups.create_backup(actor.workspace_id)
+    c.events.publish(actor.workspace_id, "backup.completed", "backup", str(res.get("id", "")), "Workspace backup created")
+    return res
 
 
 @router.get("/backups")

@@ -10,6 +10,7 @@ from prometheus_client import Counter, Gauge, Histogram
 
 from core.config import StowpostConfig
 from core.deployments.sites import SiteService
+from core.events.bus import WorkspaceEventBus
 from core.lifecycle.backup import BackupService
 from core.lifecycle.gc import LifecycleGarbageCollector
 from core.media.images import ImageService
@@ -20,6 +21,7 @@ from core.storage.service import StorageService
 from core.synchronization.engine import SyncEngine
 from core.transfers.tus import TusUploadService
 from providers.factory import ProviderRegistry
+from providers.telegram.auth import TelegramAuthManager
 from server.workers.runner import JobWorker
 
 HTTP_REQUESTS = Counter("stowpost_http_requests_total", "Total HTTP requests", ["method", "route_group", "status"])
@@ -76,6 +78,8 @@ class AppContainer:
         self.sync = SyncEngine(self.db, self.storage)
         self.gc = LifecycleGarbageCollector(self.config, self.db, self.providers)
         self.backups = BackupService(self.config, self.db, self.providers)
+        self.events = WorkspaceEventBus()
+        self.telegram_auth = TelegramAuthManager()
         self.worker = JobWorker(self.config, self.db, self.storage, self.video, self.gc, self.backups)
         self.tus = TusUploadService(self.config, self.db, self.providers, self.storage, worker=self.worker)
         self.cache = BoundedTTLCache()

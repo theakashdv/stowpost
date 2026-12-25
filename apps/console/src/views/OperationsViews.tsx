@@ -7,10 +7,13 @@ import {
   Download,
   Globe,
   HardDrive,
+  KeyRound,
   Plus,
   RefreshCw,
   Scale,
+  Send,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { FormEvent, useEffect, useState } from 'react';
 import {
@@ -29,6 +32,7 @@ import {
   StorageProvider,
   SyncConflict,
   SyncMapping,
+  TelegramDialog,
   UsageResp,
 } from '../api';
 
@@ -61,10 +65,118 @@ export function ProvidersView({
   const [peerId, setPeerId] = useState('me');
   const [allowPublic, setAllowPublic] = useState(false);
 
+  // Interactive OTP/2FA login & channel picker state (secrets stay server-side)
+  const [tgAuthMode, setTgAuthMode] = useState<'otp' | 'manual'>('otp');
+  const [tgChallengeId, setTgChallengeId] = useState<string | null>(null);
+  const [tgOtpCode, setTgOtpCode] = useState('');
+  const [tg2faPassword, setTg2faPassword] = useState('');
+  const [tgNeeds2fa, setTgNeeds2fa] = useState(false);
+  const [tgVerifiedUser, setTgVerifiedUser] = useState<string | null>(null);
+  const [tgDialogs, setTgDialogs] = useState<TelegramDialog[]>([]);
+  const [editingTgProviderId, setEditingTgProviderId] = useState<string | null>(null);
+  const [editingDialogs, setEditingDialogs] = useState<TelegramDialog[]>([]);
+  const [editingPeerId, setEditingPeerId] = useState('me');
+
+  const sendOtpMut = useMutation({
+    mutationFn: () =>
+      apiFetch<{ challenge_id: string; phone: string; code_type: string }>('/v1/providers/telegram/auth/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          api_id: Number(apiId.trim()),
+          api_hash: apiHash.trim(),
+          phone: phone.trim(),
+        }),
+      }),
+    onSuccess: (res) => {
+      setTgChallengeId(res.challenge_id);
+      setTgNeeds2fa(false);
+      setTgVerifiedUser(null);
+      setTgDialogs([]);
+      onStatus(`Telegram login code sent to ${res.phone} (${res.code_type}).`);
+    },
+    onError: (err) => onStatus(getErrorMessage(err), true),
+  });
+
+  const verifyOtpMut = useMutation({
+    mutationFn: () =>
+      apiFetch<{
+        status: 'password_required' | 'authorized';
+        challenge_id: string;
+        detail?: string;
+        user?: { id: string; username?: string | null; first_name?: string | null; phone: string };
+        dialogs?: TelegramDialog[];
+      }>('/v1/providers/telegram/auth/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          challenge_id: tgChallengeId,
+          code: tgNeeds2fa ? undefined : tgOtpCode.trim(),
+          password: tg2faPassword || undefined,
+        }),
+      }),
+    onSuccess: (res) => {
+      if (res.status === 'password_required') {
+        setTgNeeds2fa(true);
+        onStatus(res.detail || 'Two-step verification password required.');
+        return;
+      }
+      setTgNeeds2fa(false);
+      const label = res.user?.username ? `@${res.user.username}` : res.user?.first_name || res.user?.phone || 'authorized';
+      setTgVerifiedUser(label);
+      const dialogs = res.dialogs ?? [];
+      setTgDialogs(dialogs);
+      if (dialogs.length > 0 && peerId === 'me') {
+        const firstChan = dialogs.find((d) => d.kind === 'channel') ?? dialogs[0];
+        if (firstChan) setPeerId(firstChan.peer_id);
+      }
+      onStatus(`Telegram authenticated as ${label}. Select Saved Messages or a channel and save the provider.`);
+    },
+    onError: (err) => onStatus(getErrorMessage(err), true),
+  });
+
+  const loadChannelsMut = useMutation({
+    mutationFn: async (provider: StorageProvider) => {
+      const res = await apiFetch<{ current_peer_id: string; dialogs: TelegramDialog[] }>(
+        `/v1/providers/${provider.id}/telegram/channels`
+      );
+      return { provider, res };
+    },
+    onSuccess: ({ provider, res }) => {
+      setEditingTgProviderId(provider.id);
+      setEditingDialogs(res.dialogs);
+      setEditingPeerId(res.current_peer_id || 'me');
+      onStatus(`Loaded ${res.dialogs.length} Telegram channel(s)/dialog(s) for ${provider.name}.`);
+    },
+    onError: (err) => onStatus(getErrorMessage(err), true),
+  });
+
+  const updateTgPeerMut = useMutation({
+    mutationFn: (vars: { providerId: string; peerId: string }) =>
+      apiFetch(`/v1/providers/${vars.providerId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ config: { peer_id: vars.peerId.trim() || 'me' } }),
+      }),
+    onSuccess: async () => {
+      setEditingTgProviderId(null);
+      onStatus('Telegram target channel/peer updated.');
+      await qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: (err) => onStatus(getErrorMessage(err), true),
+  });
+
+  const deleteProviderMut = useMutation({
+    mutationFn: (providerId: string) => apiFetch(`/v1/providers/${providerId}`, { method: 'DELETE' }),
+    onSuccess: async () => {
+      onStatus('Storage provider removed.');
+      await qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: (err) => onStatus(getErrorMessage(err), true),
+  });
+
   const createProviderMut = useMutation({
     mutationFn: async () => {
       const config: Record<string, unknown> = {};
       const secrets: Record<string, unknown> = {};
+      let telegramAuthChallengeId: string | undefined;
 
       if (kind === 'local') {
         if (rootDir.trim()) config.root_dir = rootDir.trim();
@@ -76,12 +188,16 @@ export function ProvidersView({
         if (accessKey.trim()) secrets.access_key = accessKey.trim();
         if (secretKey.trim()) secrets.secret_key = secretKey.trim();
       } else if (kind === 'telegram') {
-        if (apiId.trim()) config.api_id = Number(apiId.trim());
-        if (phone.trim()) config.phone = phone.trim();
         config.peer_id = peerId.trim() || 'me';
         config.allow_public_serving = allowPublic;
-        if (apiHash.trim()) secrets.api_hash = apiHash.trim();
-        if (sessionString.trim()) secrets.session_string = sessionString.trim();
+        if (tgAuthMode === 'otp' && tgVerifiedUser && tgChallengeId) {
+          telegramAuthChallengeId = tgChallengeId;
+        } else {
+          if (apiId.trim()) config.api_id = Number(apiId.trim());
+          if (phone.trim()) config.phone = phone.trim();
+          if (apiHash.trim()) secrets.api_hash = apiHash.trim();
+          if (sessionString.trim()) secrets.session_string = sessionString.trim();
+        }
       }
 
       return apiFetch<{ id: string; name: string }>('/v1/providers', {
@@ -92,6 +208,7 @@ export function ProvidersView({
           storage_class_default: storageClass,
           config,
           secrets,
+          telegram_auth_challenge_id: telegramAuthChallengeId,
         }),
       });
     },
@@ -106,6 +223,12 @@ export function ProvidersView({
       setApiHash('');
       setSessionString('');
       setPhone('');
+      setTgChallengeId(null);
+      setTgOtpCode('');
+      setTg2faPassword('');
+      setTgNeeds2fa(false);
+      setTgVerifiedUser(null);
+      setTgDialogs([]);
       onStatus(`Provider "${created.name}" created.`);
       await qc.invalidateQueries({ queryKey: ['providers'] });
     },
@@ -238,40 +361,159 @@ export function ProvidersView({
           )}
 
           {kind === 'telegram' && (
-            <div className="form-grid">
-              <label className="field">
-                <span className="metric-label">API ID</span>
-                <input className="input mono" value={apiId} onChange={(e) => setApiId(e.target.value)} />
-              </label>
-              <label className="field">
-                <span className="metric-label">API Hash</span>
-                <input
-                  className="input mono"
-                  type="password"
-                  value={apiHash}
-                  onChange={(e) => setApiHash(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span className="metric-label">Phone (E.164, Optional)</span>
-                <input className="input mono" placeholder="+15551234567" value={phone} onChange={(e) => setPhone(e.target.value)} />
-              </label>
-              <label className="field">
-                <span className="metric-label">Peer / Channel ID</span>
-                <input className="input mono" value={peerId} onChange={(e) => setPeerId(e.target.value)} />
-              </label>
-              <label className="field">
-                <span className="metric-label">Session String</span>
-                <input
-                  className="input mono"
-                  type="password"
-                  value={sessionString}
-                  onChange={(e) => setSessionString(e.target.value)}
-                />
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, paddingBottom: 6 }}>
+            <div style={{ display: 'grid', gap: 10, padding: 10, border: '1px solid var(--border)', borderRadius: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  Connect your Telegram account (credentials stay encrypted server-side; up to 2,000,000,000 bytes/object). Get API ID &amp; Hash from{' '}
+                  <a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">my.telegram.org/apps</a>.
+                </span>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${tgAuthMode === 'otp' ? 'btn-primary' : ''}`}
+                    onClick={() => setTgAuthMode('otp')}
+                  >
+                    OTP Login + Channel Picker
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${tgAuthMode === 'manual' ? 'btn-primary' : ''}`}
+                    onClick={() => setTgAuthMode('manual')}
+                  >
+                    Manual Session String
+                  </button>
+                </div>
+              </div>
+
+              {tgAuthMode === 'otp' ? (
+                <>
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="metric-label">API ID</span>
+                      <input className="input mono" placeholder="12345678" value={apiId} onChange={(e) => setApiId(e.target.value)} />
+                    </label>
+                    <label className="field">
+                      <span className="metric-label">API Hash</span>
+                      <input
+                        className="input mono"
+                        type="password"
+                        placeholder="32-char api_hash"
+                        value={apiHash}
+                        onChange={(e) => setApiHash(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="metric-label">Phone (E.164 International)</span>
+                      <input className="input mono" placeholder="+919876543210" value={phone} onChange={(e) => setPhone(e.target.value)} />
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={sendOtpMut.isPending || !apiId.trim() || !apiHash.trim() || !phone.trim()}
+                        onClick={() => sendOtpMut.mutate()}
+                      >
+                        <Send size={13} /> {sendOtpMut.isPending ? 'Sending...' : 'Send Login Code'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {tgChallengeId && !tgVerifiedUser && (
+                    <div className="form-grid">
+                      {!tgNeeds2fa ? (
+                        <label className="field">
+                          <span className="metric-label">Telegram Login Code</span>
+                          <input
+                            className="input mono"
+                            placeholder="12345"
+                            value={tgOtpCode}
+                            onChange={(e) => setTgOtpCode(e.target.value)}
+                          />
+                        </label>
+                      ) : (
+                        <label className="field">
+                          <span className="metric-label">2FA Cloud Password</span>
+                          <input
+                            className="input mono"
+                            type="password"
+                            value={tg2faPassword}
+                            onChange={(e) => setTg2faPassword(e.target.value)}
+                          />
+                        </label>
+                      )}
+                      <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={verifyOtpMut.isPending || (!tgNeeds2fa ? !tgOtpCode.trim() : !tg2faPassword)}
+                          onClick={() => verifyOtpMut.mutate()}
+                        >
+                          <KeyRound size={13} /> {verifyOtpMut.isPending ? 'Verifying...' : tgNeeds2fa ? 'Unlock 2FA' : 'Verify Code'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {tgVerifiedUser && (
+                    <div className="form-grid">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                        <span className="badge badge-ok">Verified: {tgVerifiedUser}</span>
+                      </div>
+                      <label className="field">
+                        <span className="metric-label">Select Channel / Chat</span>
+                        <select className="select mono" value={peerId} onChange={(e) => setPeerId(e.target.value)}>
+                          {tgDialogs.map((d) => (
+                            <option key={d.peer_id} value={d.peer_id}>
+                              {d.title} ({d.peer_id})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span className="metric-label">Peer / Channel ID Override</span>
+                        <input className="input mono" placeholder="-1005754293758 or me" value={peerId} onChange={(e) => setPeerId(e.target.value)} />
+                      </label>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="form-grid">
+                  <label className="field">
+                    <span className="metric-label">API ID</span>
+                    <input className="input mono" value={apiId} onChange={(e) => setApiId(e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span className="metric-label">API Hash</span>
+                    <input
+                      className="input mono"
+                      type="password"
+                      value={apiHash}
+                      onChange={(e) => setApiHash(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="metric-label">Phone (E.164, Optional)</span>
+                    <input className="input mono" placeholder="+15551234567" value={phone} onChange={(e) => setPhone(e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span className="metric-label">Peer / Channel ID</span>
+                    <input className="input mono" placeholder="-1005754293758 or me" value={peerId} onChange={(e) => setPeerId(e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span className="metric-label">Session String</span>
+                    <input
+                      className="input mono"
+                      type="password"
+                      value={sessionString}
+                      onChange={(e) => setSessionString(e.target.value)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <input type="checkbox" checked={allowPublic} onChange={(e) => setAllowPublic(e.target.checked)} />
-                <span>Allow public serving</span>
+                <span>Allow public serving (disabled by default per Telegram Terms)</span>
               </label>
             </div>
           )}
@@ -309,7 +551,10 @@ export function ProvidersView({
                 <tr key={p.id}>
                   <td>
                     <strong>{p.name}</strong>
-                    <div className="mono muted">{p.id.slice(0, 8)}</div>
+                    <div className="mono muted">
+                      {p.id.slice(0, 8)}
+                      {p.kind === 'telegram' && p.config?.peer_id ? ` · peer: ${String(p.config.peer_id)}` : ''}
+                    </div>
                   </td>
                   <td className="mono">{p.kind}</td>
                   <td><span className="badge badge-cobalt">{p.storage_class_default}</span></td>
@@ -328,7 +573,7 @@ export function ProvidersView({
                   </td>
                   <td className="muted">{p.health_detail || '—'}</td>
                   <td className="mono">{formatDate(p.last_checked_at)}</td>
-                  <td>
+                  <td className="row-actions">
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -337,12 +582,55 @@ export function ProvidersView({
                     >
                       Test Health
                     </button>
+                    {p.kind === 'telegram' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={loadChannelsMut.isPending}
+                        onClick={() => loadChannelsMut.mutate(p)}
+                      >
+                        Pick Channel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      disabled={deleteProviderMut.isPending}
+                      onClick={() => deleteProviderMut.mutate(p.id)}
+                      aria-label={`Remove provider ${p.name}`}
+                    >
+                      <Trash2 size={12} />
+                    </button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+        {editingTgProviderId && (
+          <div style={{ marginTop: 12, padding: 10, border: '1px solid var(--border)', borderRadius: 6, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span className="metric-label">Switch Telegram Channel / Peer:</span>
+            <select className="select mono" value={editingPeerId} onChange={(e) => setEditingPeerId(e.target.value)}>
+              {editingDialogs.map((d) => (
+                <option key={d.peer_id} value={d.peer_id}>
+                  {d.title} ({d.peer_id})
+                </option>
+              ))}
+            </select>
+            <input className="input mono" value={editingPeerId} onChange={(e) => setEditingPeerId(e.target.value)} placeholder="-1005754293758 or me" />
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={updateTgPeerMut.isPending}
+              onClick={() => updateTgPeerMut.mutate({ providerId: editingTgProviderId, peerId: editingPeerId })}
+            >
+              Save Channel
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => setEditingTgProviderId(null)}>
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
     </>
   );

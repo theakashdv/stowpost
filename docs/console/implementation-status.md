@@ -1,0 +1,6 @@
+# STOWPOST Console V5.0 — Implementation Status
+
+- **Phases 01–35 (Core Console Shell, Window Manager, Mode Switching, Launcher, Explorer, Terminal, Monaco Editor, Resource Monitor, Process/Transfers, Sites & Compare, Providers/Pools, Media/HLS, SSE Events, Workspaces Switcher, Settings/Shortcuts, Mobile Adaptive UI):** **IMPLEMENTED AND BUILT** (`tsc -b && vite build`, route-level lazy chunks).
+- **Backend V5 & Telegram MTProto Endpoints (`server/api/v5_console_routes.py`, `providers/telegram/provider.py`, `providers/telegram/auth.py`, `migrations/005_console_preferences.sql`, `core/events/bus.py`):** **IMPLEMENTED AND VERIFIED** via `pytest` (`test_v5_console_backend.py`, `test_telegram_provider_integration.py`).
+- **Browser Acceptance (`tests/e2e/playwright_v5_acceptance.mjs`):** Executed against live STOWPOST server on Windows Chrome (`docs/console/test-evidence.md`).
+- **Deferred External / Unverified Items:** Firefox & WebKit browser engines, Docker multi-container host socket telemetry, live external SeaweedFS/Ceph/R2/Telegram account credentials (interactive OTP/2FA & MTProto code implemented, automated tests use controlled mock transport), and external OpenTelemetry Collector export.

@@ -201,6 +201,22 @@ async def tus_patch_upload(
     }
     if info.get("finalized_object_id"):
         extra["X-Stowpost-Object-Id"] = str(info["finalized_object_id"])
+        c.events.publish(
+            actor.workspace_id,
+            "tus.completed",
+            "object",
+            str(info["finalized_object_id"]),
+            f"Completed resumable upload {info['object_key']}",
+        )
+    else:
+        c.events.publish(
+            actor.workspace_id,
+            "tus.progress",
+            "tus",
+            upload_id,
+            f"Uploaded {info['upload_offset']}/{info['upload_length']} B",
+            {"upload_offset": info["upload_offset"], "upload_length": info["upload_length"]},
+        )
     return Response(status_code=204, headers=_tus_headers(c, extra))
 
 

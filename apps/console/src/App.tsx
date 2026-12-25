@@ -1,57 +1,70 @@
-import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   Archive,
-  Clock,
+  Bell,
+  Code2,
   Command,
   FolderOpen,
   Globe,
   HardDrive,
-  Image as ImageIcon,
   KeyRound,
   Layers,
-  LayoutDashboard,
+  LayoutGrid,
   LogOut,
+  Maximize2,
+  Monitor,
   Moon,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
+  Play,
   RefreshCw,
   Search,
+  Settings,
   Sun,
-  Upload,
-  Video,
+  Terminal as TerminalIcon,
+  UploadCloud,
   Workflow,
   X,
 } from 'lucide-react';
-import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react';
+import { FormEvent, lazy, ReactNode, Suspense, useCallback, useEffect, useState } from 'react';
+import { Group, Panel, Separator } from 'react-resizable-panels';
 import {
-  ApiKeyRecord,
   apiFetch,
-  AuditEvent,
   BackupRecord,
   Bucket,
+  ConsoleAppId,
   DeploymentRecord,
   formatBytes,
-  formatDate,
   getErrorMessage,
   HealthResp,
   MeResp,
+  OperatingMode,
   ProcessingJob,
   Project,
-  SectionId,
   SiteRecord,
   StorageObject,
   StorageProvider,
   SyncMapping,
   UsageResp,
 } from './api';
-import { CommandPalette, PaletteNavItem } from './components/CommandPalette';
-import { ObjectInspector } from './components/ObjectInspector';
-import { StowpostLogo } from './Logo';
 import {
-  abortTusUpload,
-  clearTusCursors,
-  TusProgress,
-  tusCursorKey,
-  uploadFileResumable,
-} from './tusClient';
+  IdentityWorkspacesApp,
+  ProcessManagerApp,
+  SettingsApp,
+  TransfersApp,
+  WorkspaceEventsApp,
+} from './apps/OperationsApps';
+import { AppLauncherModal } from './components/AppLauncherModal';
+import { CommandPalette } from './components/CommandPalette';
+import { ObjectInspector } from './components/ObjectInspector';
+import { WindowManagerCanvas } from './components/WindowManagerCanvas';
+import { useWorkspaceEvents } from './hooks/useWorkspaceEvents';
+import { StowpostLogo } from './Logo';
+import { APP_BY_ID } from './registry/appRegistry';
+import { useWorkspaceStore, WindowInstance } from './store/workspaceStore';
+import { clearTusCursors } from './tusClient';
 import { DamSearchView } from './views/DamSearchView';
 import {
   BackupsDiagnosticsView,
@@ -61,6 +74,23 @@ import {
 } from './views/OperationsViews';
 import { PoolsView } from './views/PoolsView';
 import { WorkflowsPluginsView } from './views/WorkflowsPluginsView';
+
+// Lazy-load heavy specialized workspaces (keeps initial console bundle lean)
+const ExplorerApp = lazy(() =>
+  import('./apps/ExplorerApp').then((m) => ({ default: m.ExplorerApp }))
+);
+const TerminalApp = lazy(() =>
+  import('./apps/TerminalApp').then((m) => ({ default: m.TerminalApp }))
+);
+const CodeEditorApp = lazy(() =>
+  import('./apps/CodeEditorApp').then((m) => ({ default: m.CodeEditorApp }))
+);
+const MediaPlayerApp = lazy(() =>
+  import('./apps/MediaPlayerApp').then((m) => ({ default: m.MediaPlayerApp }))
+);
+const ResourceMonitorApp = lazy(() =>
+  import('./apps/ResourceMonitorApp').then((m) => ({ default: m.ResourceMonitorApp }))
+);
 
 const queryClient = new QueryClient();
 
@@ -102,15 +132,15 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
   };
 
   return (
-    <main style={{ maxWidth: 420, margin: '72px auto', padding: 20 }}>
+    <main style={{ maxWidth: 420, margin: '64px auto', padding: 20 }}>
       <div className="panel">
-        <div style={{ marginBottom: 16 }}>
+        <div style={{ marginBottom: 14 }}>
           <StowpostLogo />
         </div>
-        <h1 style={{ fontSize: 18, margin: '0 0 6px' }}>
-          {needsSetup ? 'Initial Administrator Setup' : 'Sign in to STOWPOST'}
+        <h1 style={{ fontSize: 17, margin: '0 0 6px' }}>
+          {needsSetup ? 'Initial Administrator Setup' : 'Sign in to STOWPOST Console'}
         </h1>
-        <p className="muted" style={{ margin: '0 0 16px' }}>
+        <p className="muted" style={{ margin: '0 0 14px', fontSize: 12 }}>
           {needsSetup
             ? 'Create the local administrator account and default workspace.'
             : 'Authenticate with your self-hosted STOWPOST credentials.'}
@@ -120,33 +150,17 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
             <>
               <label className="field">
                 <span className="metric-label">Display Name</span>
-                <input
-                  className="input"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  required
-                />
+                <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
               </label>
               <label className="field">
                 <span className="metric-label">Workspace Name</span>
-                <input
-                  className="input"
-                  value={workspaceName}
-                  onChange={(e) => setWorkspaceName(e.target.value)}
-                  required
-                />
+                <input className="input" value={workspaceName} onChange={(e) => setWorkspaceName(e.target.value)} required />
               </label>
             </>
           )}
           <label className="field">
             <span className="metric-label">Email</span>
-            <input
-              className="input"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-            />
+            <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
           </label>
           <label className="field">
             <span className="metric-label">Password (min 8 chars)</span>
@@ -165,7 +179,7 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
             </div>
           )}
           <button className="btn btn-primary" type="submit" disabled={busy}>
-            {busy ? 'Working...' : needsSetup ? 'Initialize STOWPOST' : 'Sign In'}
+            {busy ? 'Authenticating...' : needsSetup ? 'Initialize STOWPOST' : 'Sign In'}
           </button>
         </form>
       </div>
@@ -173,72 +187,59 @@ function AuthGate({ needsSetup, onDone }: { needsSetup: boolean; onDone: () => v
   );
 }
 
-interface NavGroup {
-  group: string;
-  items: Array<PaletteNavItem & { icon: ReactNode }>;
-}
-
-const NAV_GROUPS: NavGroup[] = [
-  {
-    group: 'Core',
-    items: [
-      { id: 'overview', label: 'Overview', keywords: 'dashboard usage activity metrics', icon: <LayoutDashboard size={16} /> },
-      { id: 'files', label: 'Buckets & Files', keywords: 'objects projects upload storage', icon: <FolderOpen size={16} /> },
-      { id: 'dam', label: 'DAM & Search', keywords: 'operators collections tags duplicates', icon: <Search size={16} /> },
-    ],
-  },
-  {
-    group: 'Storage Fabric',
-    items: [
-      { id: 'pools', label: 'Storage Pools', keywords: 'placement decisions replication members', icon: <Layers size={16} /> },
-      { id: 'providers', label: 'Storage Providers', keywords: 'local s3 r2 telegram health', icon: <HardDrive size={16} /> },
-    ],
-  },
-  {
-    group: 'Delivery & Automation',
-    items: [
-      { id: 'media', label: 'Media Delivery', keywords: 'images webp video hls stream', icon: <ImageIcon size={16} /> },
-      { id: 'sites', label: 'Sites & Domains', keywords: 'static hosting deploy rollback dns', icon: <Globe size={16} /> },
-      { id: 'workflows', label: 'Workflows & Plugins', keywords: 'automation rules triggers extensions', icon: <Workflow size={16} /> },
-    ],
-  },
-  {
-    group: 'Operations',
-    items: [
-      { id: 'sync', label: 'Sync & Conflicts', keywords: 'folder mapping jobs worker queue', icon: <RefreshCw size={16} /> },
-      { id: 'keys', label: 'API Keys', keywords: 'tokens credentials scopes', icon: <KeyRound size={16} /> },
-      { id: 'backups', label: 'Backups & Diagnostics', keywords: 'health quota reconcile portability export gc', icon: <Archive size={16} /> },
-    ],
-  },
+const RAIL_SHORTCUTS: Array<{ appId: ConsoleAppId; title: string; icon: ReactNode }> = [
+  { appId: 'explorer', title: 'STOWPOST Explorer', icon: <FolderOpen size={17} /> },
+  { appId: 'dam-search', title: 'DAM & Search', icon: <Search size={17} /> },
+  { appId: 'storage-pools', title: 'Storage Pools', icon: <Layers size={17} /> },
+  { appId: 'providers', title: 'Providers', icon: <HardDrive size={17} /> },
+  { appId: 'sites-manager', title: 'Sites & Domains', icon: <Globe size={17} /> },
+  { appId: 'media-player', title: 'Media Player', icon: <Play size={17} /> },
+  { appId: 'terminal', title: 'STOWPOST Terminal', icon: <TerminalIcon size={17} /> },
+  { appId: 'code-editor', title: 'Code Editor', icon: <Code2 size={17} /> },
+  { appId: 'resource-monitor', title: 'Resource Monitor', icon: <Activity size={17} /> },
+  { appId: 'workflows-plugins', title: 'Workflows & Plugins', icon: <Workflow size={17} /> },
+  { appId: 'backups-recovery', title: 'Backups & Recovery', icon: <Archive size={17} /> },
+  { appId: 'api-keys', title: 'Workspaces & API Keys', icon: <KeyRound size={17} /> },
+  { appId: 'settings', title: 'Settings & Shortcuts', icon: <Settings size={17} /> },
 ];
 
-const ALL_NAV_ITEMS: PaletteNavItem[] = NAV_GROUPS.flatMap((g) => g.items);
-
-function ConsoleApp() {
+function VirtualConsoleShell() {
   const qc = useQueryClient();
-  const [section, setSection] = useState<SectionId>('overview');
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    try {
-      return localStorage.getItem('stowpost-theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
-  const [statusBanner, setStatusBanner] = useState<{ text: string; isError: boolean } | null>(null);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [inspectedObject, setInspectedObject] = useState<StorageObject | null>(null);
-  const [damInitialQuery, setDamInitialQuery] = useState('');
+  const {
+    mode,
+    setMode,
+    theme,
+    setTheme,
+    density,
+    sidebarCollapsed,
+    toggleSidebar,
+    bottomPanelOpen,
+    bottomPanelTab,
+    setBottomPanel,
+    inspectorOpen,
+    setInspectorOpen,
+    inspectedObjectId,
+    setInspectedObjectId,
+    activeAppId,
+    activeWindowId,
+    windows,
+    openApp,
+    closeWindow,
+    focusWindow,
+    setExplorerBucket,
+    resetLayout,
+    exportSerializableState,
+    hydratePreferences,
+    resetForAccountSwitch,
+  } = useWorkspaceStore();
 
-  const [searchQ, setSearchQ] = useState('');
-  const [selectedBucket, setSelectedBucket] = useState('');
-  const [includeDeleted, setIncludeDeleted] = useState(false);
-  const [previewObject, setPreviewObject] = useState<StorageObject | null>(null);
-  const [tusTask, setTusTask] = useState<{
-    file: File;
-    bucketId: string;
-    progress: TusProgress;
-    controller?: AbortController;
-  } | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [damInitialQuery, setDamInitialQuery] = useState('');
+  const [statusBanner, setStatusBanner] = useState<{ text: string; isError: boolean } | null>(null);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false
+  );
 
   const setStatus = useCallback((text: string, isError = false) => {
     setStatusBanner({ text, isError });
@@ -246,23 +247,21 @@ function ConsoleApp() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('stowpost-theme', theme);
-    } catch {
-      // ignore storage failure
-    }
-  }, [theme]);
+    document.documentElement.setAttribute('data-density', density);
+  }, [theme, density]);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen((open) => !open);
+    const onResize = () => {
+      const mobile = window.innerWidth <= 900;
+      setIsMobile(mobile);
+      if (mobile && useWorkspaceStore.getState().inspectorOpen) {
+        setInspectorOpen(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [setInspectorOpen]);
 
   const health = useQuery({
     queryKey: ['health'],
@@ -271,10 +270,47 @@ function ConsoleApp() {
   const me = useQuery({
     queryKey: ['me'],
     queryFn: () => apiFetch<MeResp>('/v1/auth/me'),
+    enabled: Boolean(health.data && !health.data.needs_setup),
     retry: false,
   });
 
   const authed = Boolean(me.data);
+  const { events: sseEvents, connected: sseConnected, clearEvents } = useWorkspaceEvents(authed);
+
+  // Hydrate saved non-sensitive layout preferences per user + workspace
+  const prefsQuery = useQuery({
+    queryKey: ['console-preferences', me.data?.user_id, me.data?.workspace_id],
+    queryFn: () =>
+      apiFetch<{ mode?: OperatingMode; theme?: 'light' | 'dark'; density?: 'compact' | 'comfortable'; state?: Record<string, unknown> }>(
+        '/v1/console/preferences'
+      ),
+    enabled: authed,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (prefsQuery.data) {
+      hydratePreferences(prefsQuery.data);
+    }
+  }, [prefsQuery.data, hydratePreferences]);
+
+  const savePreferences = useCallback(async () => {
+    if (!authed) return;
+    try {
+      await apiFetch('/v1/console/preferences', {
+        method: 'PUT',
+        body: JSON.stringify({
+          mode,
+          theme,
+          density,
+          state: exportSerializableState(),
+        }),
+      });
+      setStatus('Workspace layout & preferences saved.');
+    } catch (err) {
+      setStatus(getErrorMessage(err), true);
+    }
+  }, [authed, mode, theme, density, exportSerializableState, setStatus]);
 
   const usage = useQuery({
     queryKey: ['usage'],
@@ -297,14 +333,8 @@ function ConsoleApp() {
     enabled: authed,
   });
   const objects = useQuery({
-    queryKey: ['objects', selectedBucket, searchQ, includeDeleted],
-    queryFn: () => {
-      const p = new URLSearchParams();
-      if (selectedBucket) p.set('bucket_id', selectedBucket);
-      if (searchQ) p.set('q', searchQ);
-      if (includeDeleted) p.set('include_deleted', 'true');
-      return apiFetch<{ items: StorageObject[] }>(`/v1/objects?${p.toString()}`);
-    },
+    queryKey: ['objects'],
+    queryFn: () => apiFetch<{ items: StorageObject[] }>('/v1/objects?limit=200'),
     enabled: authed,
   });
   const sites = useQuery({
@@ -317,170 +347,70 @@ function ConsoleApp() {
     queryFn: () => apiFetch<DeploymentRecord[]>('/v1/deployments'),
     enabled: authed,
   });
-  const keys = useQuery({
-    queryKey: ['keys'],
-    queryFn: () => apiFetch<ApiKeyRecord[]>('/v1/auth/api-keys'),
-    enabled: authed,
-  });
-  const backups = useQuery({
-    queryKey: ['backups'],
-    queryFn: () => apiFetch<BackupRecord[]>('/v1/backups'),
-    enabled: authed,
-  });
-  const activity = useQuery({
-    queryKey: ['activity'],
-    queryFn: () => apiFetch<AuditEvent[]>('/v1/activity'),
-    enabled: authed,
-  });
-  const jobs = useQuery({
-    queryKey: ['jobs'],
-    queryFn: () => apiFetch<ProcessingJob[]>('/v1/jobs'),
-    enabled: authed,
-  });
   const syncMappings = useQuery({
     queryKey: ['sync-mappings'],
     queryFn: () => apiFetch<SyncMapping[]>('/v1/sync/mappings'),
     enabled: authed,
   });
+  const jobsQuery = useQuery({
+    queryKey: ['jobs'],
+    queryFn: () => apiFetch<ProcessingJob[]>('/v1/jobs'),
+    enabled: authed,
+  });
+  const backupsQuery = useQuery({
+    queryKey: ['backups'],
+    queryFn: () => apiFetch<BackupRecord[]>('/v1/backups'),
+    enabled: authed,
+  });
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        openApp('dam-search');
+      } else if (e.key === 'Escape') {
+        setPaletteOpen(false);
+        setLauncherOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleSidebar, openApp]);
 
   const refreshAll = useCallback(() => {
-    void qc.invalidateQueries();
+    qc.invalidateQueries();
   }, [qc]);
-
-  const uploadMut = useMutation({
-    mutationFn: async (vars: { bucketId: string; file: File; ttlSeconds?: number }) => {
-      const fd = new FormData();
-      fd.append('bucket_id', vars.bucketId);
-      fd.append('file', vars.file);
-      if (vars.ttlSeconds) fd.append('ttl_seconds', String(vars.ttlSeconds));
-      return apiFetch(vars.ttlSeconds ? '/v1/temp' : '/v1/objects', { method: 'POST', body: fd });
-    },
-    onSuccess: () => {
-      setStatus('Upload committed and verified.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const createProjectMut = useMutation({
-    mutationFn: async (name: string) => {
-      const slug = name
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-|-$/g, '');
-      return apiFetch('/v1/projects', { method: 'POST', body: JSON.stringify({ name, slug }) });
-    },
-    onSuccess: () => {
-      setStatus('Project created.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const createBucketMut = useMutation({
-    mutationFn: async (vars: {
-      project_id: string;
-      name: string;
-      visibility: string;
-      storage_class: string;
-      default_provider_id: string | null;
-    }) => apiFetch('/v1/buckets', { method: 'POST', body: JSON.stringify(vars) }),
-    onSuccess: () => {
-      setStatus('Bucket created.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const deleteObjectMut = useMutation({
-    mutationFn: (objectId: string) => apiFetch(`/v1/objects/${objectId}`, { method: 'DELETE' }),
-    onSuccess: () => {
-      setStatus('Object soft-deleted.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const restoreObjectMut = useMutation({
-    mutationFn: (objectId: string) => apiFetch(`/v1/objects/${objectId}/restore`, { method: 'POST' }),
-    onSuccess: () => {
-      setStatus('Object restored.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const hlsMut = useMutation({
-    mutationFn: (objectId: string) => apiFetch(`/v1/videos/${objectId}/process`, { method: 'POST' }),
-    onSuccess: () => {
-      setStatus('HLS transcode job queued.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const createKeyMut = useMutation({
-    mutationFn: (name: string) =>
-      apiFetch<{ api_key: string }>('/v1/auth/api-keys', {
-        method: 'POST',
-        body: JSON.stringify({ name, scopes: ['*'] }),
-      }),
-    onSuccess: (created) => {
-      setStatus(`New API Key (save once): ${created.api_key}`);
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
-
-  const revokeKeyMut = useMutation({
-    mutationFn: (keyId: string) => apiFetch(`/v1/auth/api-keys/${keyId}`, { method: 'DELETE' }),
-    onSuccess: () => {
-      setStatus('API key revoked.');
-      refreshAll();
-    },
-    onError: (err) => setStatus(getErrorMessage(err), true),
-  });
 
   const reconcileQuotaAction = async () => {
     try {
       const res = await apiFetch<{ used_bytes?: number }>('/v1/workspaces/reconcile-quota', { method: 'POST' });
-      setStatus(
-        res.used_bytes !== undefined
-          ? `Quota reconciled: ${formatBytes(res.used_bytes)} used.`
-          : 'Workspace quota reconciled.'
-      );
+      setStatus(`Quota reconciled: ${formatBytes(res.used_bytes ?? 0)} used.`);
       refreshAll();
     } catch (err) {
       setStatus(getErrorMessage(err), true);
     }
   };
 
-  const exportPortabilityAction = async () => {
+  const runGcAction = async () => {
     try {
-      const res = await fetch('/v1/portability/export', { credentials: 'include' });
-      if (!res.ok) {
-        const txt = await res.text().catch(() => '');
-        throw new Error(txt || `${res.status} ${res.statusText}`);
-      }
-      const blob = await res.blob();
-      const ct = res.headers.get('content-type') || '';
-      const ext = ct.includes('zip') ? 'zip' : ct.includes('tar') || ct.includes('gzip') ? 'tar.gz' : 'json';
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `stowpost-portability-export.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatus('Portability export downloaded.');
+      const res = await apiFetch<{ expired_objects?: number; cleaned_uploads?: number }>('/v1/temp/gc', { method: 'POST' });
+      setStatus(`GC finished: ${res.expired_objects ?? 0} objects, ${res.cleaned_uploads ?? 0} stale uploads removed.`);
+      refreshAll();
     } catch (err) {
       setStatus(getErrorMessage(err), true);
     }
   };
 
   if (health.isLoading) {
-    return <div style={{ padding: 32 }}>Checking STOWPOST node health...</div>;
+    return <div style={{ padding: 28 }}>Connecting to STOWPOST node...</div>;
   }
 
   if (health.isError) {
@@ -497,731 +427,589 @@ function ConsoleApp() {
     return <AuthGate needsSetup={Boolean(health.data?.needs_setup)} onDone={refreshAll} />;
   }
 
-  const activeBucketId = selectedBucket || buckets.data?.[0]?.id || '';
-  const activeNav = ALL_NAV_ITEMS.find((n) => n.id === section);
+  const projectList = projects.data ?? [];
+  const bucketList = buckets.data ?? [];
   const providerList = providers.data ?? [];
+  const objectList = objects.data?.items ?? [];
+  const siteList = sites.data ?? [];
+  const inspectedObj = objectList.find((o) => o.id === inspectedObjectId) ?? null;
 
-  return (
-    <div className="layout">
-      <a href="#main-content" className="skip-link">
-        Skip to main content
-      </a>
-
-      <aside className="sidebar" aria-label="Primary navigation">
-        <StowpostLogo />
-        <nav className="nav-list">
-          {NAV_GROUPS.map((grp) => (
-            <div key={grp.group}>
-              <div className="nav-group-label">{grp.group}</div>
-              {grp.items.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="nav-btn"
-                  aria-current={section === item.id ? 'page' : undefined}
-                  onClick={() => setSection(item.id)}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                </button>
-              ))}
-            </div>
-          ))}
-        </nav>
-
-        <div style={{ marginTop: 'auto', display: 'grid', gap: 8 }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-          >
-            {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
-            <span>{theme === 'light' ? 'Dark Mode' : 'Light Mode'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={async () => {
-              try {
-                tusTask?.controller?.abort();
-                clearTusCursors();
-                setTusTask(null);
-                await apiFetch('/v1/auth/logout', { method: 'POST' });
-                qc.clear();
-                refreshAll();
-              } catch (err) {
-                setStatus(getErrorMessage(err), true);
-              }
-            }}
-          >
-            <LogOut size={14} />
-            <span>Sign Out</span>
-          </button>
-        </div>
-      </aside>
-
-      <main id="main-content" className="main" tabIndex={-1}>
-        <header className="topbar">
-          <div>
-            <h1 style={{ margin: 0, fontSize: 19 }}>{activeNav?.label}</h1>
-            <div className="muted" style={{ fontSize: 12 }}>
-              {me.data.email} · {me.data.role} · Node v{health.data?.version} · DB {health.data?.database}
-            </div>
-          </div>
-          <div className="row-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setPaletteOpen(true)}
-              aria-label="Open command palette (Ctrl+K)"
-            >
-              <Command size={14} /> Command Palette <span className="kbd">Ctrl+K</span>
-            </button>
-            <button type="button" className="btn" onClick={refreshAll}>
-              <RefreshCw size={14} /> Refresh
-            </button>
-          </div>
-        </header>
-
-        {statusBanner && (
-          <div
-            className={`banner ${statusBanner.isError ? 'banner-error' : 'banner-ok'}`}
-            role={statusBanner.isError ? 'alert' : 'status'}
-          >
-            <span style={{ wordBreak: 'break-word' }}>{statusBanner.text}</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setStatusBanner(null)}
-              aria-label="Dismiss notification"
-            >
-              <X size={12} />
-            </button>
-          </div>
-        )}
-
-        {section === 'overview' && (
-          <>
-            <section className="grid-metrics" aria-label="Storage measurements">
-              <div className="panel">
-                <div className="metric-label">Stored Bytes</div>
-                <div className="metric-value">{formatBytes(usage.data?.stored_bytes || 0)}</div>
-                <div className="metric-sub">
-                  Quota: {usage.data?.quota_bytes ? formatBytes(usage.data.quota_bytes) : 'Unlimited'}
-                </div>
-              </div>
-              <div className="panel">
-                <div className="metric-label">Objects</div>
-                <div className="metric-value">{usage.data?.object_count ?? 0}</div>
-                <div className="metric-sub">Active workspace objects</div>
-              </div>
-              <div className="panel">
-                <div className="metric-label">Temporary Objects</div>
-                <div className="metric-value">{usage.data?.temp_object_count ?? 0}</div>
-                <div className="metric-sub">TTL-bounded entries</div>
-              </div>
-              <div className="panel">
-                <div className="metric-label">Static Sites</div>
-                <div className="metric-value">{usage.data?.site_count ?? 0}</div>
-                <div className="metric-sub">Configured sites</div>
-              </div>
-              <div className="panel">
-                <div className="metric-label">Queued Jobs</div>
-                <div className="metric-value">{usage.data?.queued_jobs ?? 0}</div>
-                <div className="metric-sub">
-                  FFmpeg: {health.data?.ffmpeg_available ? 'ready' : 'not detected'}
-                </div>
-              </div>
-            </section>
-
-            <div className="panel">
-              <div className="panel-header">
-                <h2 className="panel-title">Recent Audit Activity</h2>
-              </div>
-              {!activity.data?.length ? (
-                <p className="muted" style={{ margin: 0 }}>No recorded audit activity yet.</p>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Time</th>
-                        <th>Action</th>
-                        <th>Resource</th>
-                        <th>ID</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activity.data.slice(0, 15).map((ev) => (
-                        <tr key={ev.id}>
-                          <td className="mono">{formatDate(ev.created_at)}</td>
-                          <td className="mono">{ev.action}</td>
-                          <td>{ev.resource_type}</td>
-                          <td className="mono">{ev.resource_id}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        {section === 'files' && (
-          <>
-            <div className="panel" style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  const name = String(fd.get('pname') || '').trim();
-                  if (!name) return;
-                  createProjectMut.mutate(name);
-                  e.currentTarget.reset();
-                }}
-                style={{ display: 'flex', gap: 8, alignItems: 'center' }}
-              >
-                <input name="pname" className="input" placeholder="New project name" required />
-                <button className="btn" type="submit" disabled={createProjectMut.isPending}>
-                  Create Project
-                </button>
-              </form>
-
-              {projects.data && projects.data.length > 0 && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const fd = new FormData(e.currentTarget);
-                    const dp = String(fd.get('default_provider_id') || '').trim();
-                    createBucketMut.mutate({
-                      project_id: String(fd.get('project_id') || ''),
-                      name: String(fd.get('bname') || ''),
-                      visibility: String(fd.get('visibility') || 'private'),
-                      storage_class: String(fd.get('storage_class') || 'WARM'),
-                      default_provider_id: dp || null,
-                    });
-                    e.currentTarget.reset();
-                  }}
-                  style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
-                >
-                  <select name="project_id" className="select" aria-label="Project">
-                    {projects.data.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </select>
-                  <input name="bname" className="input" placeholder="new-bucket-name" required />
-                  <select name="visibility" className="select" aria-label="Visibility">
-                    <option value="private">private</option>
-                    <option value="public">public</option>
-                  </select>
-                  <select name="storage_class" className="select" aria-label="Storage class">
-                    <option value="WARM">WARM</option>
-                    <option value="HOT">HOT</option>
-                    <option value="COLD">COLD</option>
-                    <option value="PRIVATE">PRIVATE</option>
-                  </select>
-                  <select name="default_provider_id" className="select" aria-label="Default provider">
-                    <option value="">Auto provider</option>
-                    {providerList.map((prov) => (
-                      <option key={prov.id} value={prov.id}>
-                        {prov.name} ({prov.kind})
-                      </option>
-                    ))}
-                  </select>
-                  <button className="btn btn-primary" type="submit" disabled={createBucketMut.isPending}>
-                    Create Bucket
-                  </button>
-                </form>
-              )}
-            </div>
-
-            <div className="panel" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-              <select
-                aria-label="Filter by bucket"
-                className="select"
-                value={activeBucketId}
-                onChange={(e) => setSelectedBucket(e.target.value)}
-              >
-                <option value="">All buckets</option>
-                {buckets.data?.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} ({b.visibility} · {b.storage_class})
-                  </option>
-                ))}
-              </select>
-              <input
-                aria-label="Search objects"
-                className="input"
-                placeholder="Filter object keys..."
-                value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
-              />
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={includeDeleted}
-                  onChange={(e) => setIncludeDeleted(e.target.checked)}
-                />
-                <span>Include deleted</span>
-              </label>
-              {activeBucketId && (
-                <label className="btn btn-primary">
-                  <Upload size={14} /> Upload Object
-                  <input
-                    type="file"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) uploadMut.mutate({ bucketId: activeBucketId, file: f });
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-              )}
-              {activeBucketId && me.data && (
-                <label className="btn">
-                  <Upload size={14} /> Resumable Upload (Tus)
-                  <input
-                    type="file"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (!f || !me.data) return;
-                      const ctrl = new AbortController();
-                      setTusTask({
-                        file: f,
-                        bucketId: activeBucketId,
-                        progress: { status: 'uploading', confirmedBytes: 0, totalBytes: f.size },
-                        controller: ctrl,
-                      });
-                      uploadFileResumable({
-                        file: f,
-                        bucketId: activeBucketId,
-                        userEmail: me.data.email,
-                        signal: ctrl.signal,
-                        onProgress: (p) =>
-                          setTusTask((prev) => (prev ? { ...prev, progress: p } : null)),
-                      })
-                        .then((res) => {
-                          setStatus(`Resumable upload completed (${formatBytes(res.confirmedBytes)}).`);
-                          qc.invalidateQueries({ queryKey: ['objects'] });
-                          qc.invalidateQueries({ queryKey: ['usage'] });
-                        })
-                        .catch((err) => {
-                          if ((err as Error).name === 'AbortError') {
-                            setStatus('Resumable upload paused; offset saved for resume.');
-                          } else {
-                            const msg = getErrorMessage(err);
-                            setTusTask((prev) =>
-                              prev ? { ...prev, progress: { ...prev.progress, status: 'error', error: msg } } : null
-                            );
-                            setStatus(msg, true);
-                          }
-                        });
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-              )}
-              {activeBucketId && (
-                <label className="btn">
-                  <Clock size={14} /> Upload Temp (1h)
-                  <input
-                    type="file"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) uploadMut.mutate({ bucketId: activeBucketId, file: f, ttlSeconds: 3600 });
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-              )}
-            </div>
-
-            {tusTask && (
-              <div className="panel" aria-label="Resumable upload progress">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                  <div>
-                    <strong>Resumable Upload (Tus): {tusTask.file.name}</strong>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      Destination bucket: <span className="mono">{tusTask.bucketId}</span> ·{' '}
-                      Confirmed {formatBytes(tusTask.progress.confirmedBytes)} / {formatBytes(tusTask.progress.totalBytes)} (
-                      {tusTask.progress.totalBytes > 0
-                        ? Math.round((tusTask.progress.confirmedBytes / tusTask.progress.totalBytes) * 100)
-                        : 100}
-                      %) · Status: <strong>{tusTask.progress.status}</strong>
-                    </div>
-                  </div>
-                  <div className="row-actions">
-                    {tusTask.progress.status === 'uploading' && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => tusTask.controller?.abort()}
-                      >
-                        Pause
-                      </button>
-                    )}
-                    {(tusTask.progress.status === 'paused' || tusTask.progress.status === 'error') && me.data && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => {
-                          const ctrl = new AbortController();
-                          setTusTask((prev) =>
-                            prev
-                              ? { ...prev, controller: ctrl, progress: { ...prev.progress, status: 'uploading', error: undefined } }
-                              : null
-                          );
-                          uploadFileResumable({
-                            file: tusTask.file,
-                            bucketId: tusTask.bucketId,
-                            userEmail: me.data!.email,
-                            signal: ctrl.signal,
-                            onProgress: (p) =>
-                              setTusTask((prev) => (prev ? { ...prev, progress: p } : null)),
-                          })
-                            .then((res) => {
-                              setStatus(`Resumable upload resumed & completed (${formatBytes(res.confirmedBytes)}).`);
-                              qc.invalidateQueries({ queryKey: ['objects'] });
-                              qc.invalidateQueries({ queryKey: ['usage'] });
-                            })
-                            .catch((err) => {
-                              if ((err as Error).name !== 'AbortError') {
-                                setStatus(getErrorMessage(err), true);
-                              }
-                            });
-                        }}
-                      >
-                        Resume / Retry
-                      </button>
-                    )}
-                    {tusTask.progress.status !== 'completed' && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={async () => {
-                          tusTask.controller?.abort();
-                          if (tusTask.progress.uploadUrl && me.data) {
-                            await abortTusUpload(
-                              tusTask.progress.uploadUrl,
-                              tusCursorKey(me.data.email, tusTask.bucketId, tusTask.file)
-                            ).catch(() => {});
-                          }
-                          setTusTask(null);
-                          setStatus('Resumable upload cancelled.');
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    )}
-                    {tusTask.progress.status === 'completed' && (
-                      <button type="button" className="btn btn-sm" onClick={() => setTusTask(null)}>
-                        Dismiss
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="panel">
-              {!objects.data?.items.length ? (
-                <p className="muted" style={{ margin: 0 }}>No objects stored in this view yet.</p>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Key</th>
-                        <th>Type</th>
-                        <th>Size</th>
-                        <th>Class</th>
-                        <th>Status</th>
-                        <th>Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {objects.data.items.map((obj) => {
-                        const isDel = Boolean(obj.is_deleted);
-                        return (
-                          <tr key={obj.id}>
-                            <td className="mono">{obj.object_key}</td>
-                            <td>{obj.mime_type}</td>
-                            <td>{formatBytes(obj.size_bytes)}</td>
-                            <td><span className="badge badge-cobalt">{obj.storage_class}</span></td>
-                            <td>
-                              <span className={`badge ${isDel ? 'badge-danger' : 'badge-ok'}`}>
-                                {isDel ? 'deleted' : 'active'}
-                              </span>
-                            </td>
-                            <td className="row-actions">
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                onClick={() => setInspectedObject(obj)}
-                              >
-                                Inspect
-                              </button>
-                              <a className="btn btn-sm" href={`/v1/objects/${obj.id}/download`}>
-                                Download
-                              </a>
-                              {(obj.mime_type.startsWith('image/') || obj.mime_type.startsWith('video/')) && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() => setPreviewObject(obj)}
-                                >
-                                  Preview
-                                </button>
-                              )}
-                              {isDel ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  disabled={restoreObjectMut.isPending}
-                                  onClick={() => restoreObjectMut.mutate(obj.id)}
-                                >
-                                  Restore
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger"
-                                  disabled={deleteObjectMut.isPending}
-                                  onClick={() => deleteObjectMut.mutate(obj.id)}
-                                >
-                                  Delete
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            {previewObject && (
-              <div className="panel">
-                <div className="panel-header">
-                  <strong>Preview: {previewObject.object_key}</strong>
-                  <button type="button" className="btn btn-sm" onClick={() => setPreviewObject(null)}>
-                    Close
-                  </button>
-                </div>
-                {previewObject.mime_type.startsWith('image/') ? (
-                  <img
-                    src={`/images/${previewObject.id}?w=960&format=webp`}
-                    alt={previewObject.object_key}
-                    style={{ maxWidth: '100%', maxHeight: 420 }}
-                  />
-                ) : (
-                  <video controls src={`/videos/${previewObject.id}`} style={{ maxWidth: '100%', maxHeight: 420 }} />
-                )}
-              </div>
-            )}
-          </>
-        )}
-
-        {section === 'dam' && (
-          <DamSearchView
-            initialQuery={damInitialQuery}
-            onInspectObject={setInspectedObject}
+  const renderApplication = (appId: ConsoleAppId, winId = 'workspace-main', winProps: Record<string, unknown> = {}) => {
+    switch (appId) {
+      case 'explorer':
+        return (
+          <ExplorerApp
+            winId={winId}
+            userEmail={me.data!.email}
+            projects={projectList}
+            buckets={bucketList}
+            providers={providerList}
             onStatus={setStatus}
           />
-        )}
-
-        {section === 'pools' && <PoolsView providers={providerList} onStatus={setStatus} />}
-
-        {section === 'providers' && <ProvidersView providers={providerList} onStatus={setStatus} />}
-
-        {section === 'media' && (
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Media Assets</h2>
-            </div>
-            <p className="muted" style={{ marginTop: 0 }}>
-              Images transform on demand via <code className="mono">/images/&#123;id&#125;?w=640&amp;format=webp</code>.
-              Videos stream via HTTP Range (<code className="mono">/videos/&#123;id&#125;</code>) and support FFmpeg HLS generation.
-            </p>
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Object</th>
-                    <th>MIME</th>
-                    <th>Size</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(objects.data?.items || [])
-                    .filter((o) => o.mime_type.startsWith('image/') || o.mime_type.startsWith('video/'))
-                    .map((o) => (
-                      <tr key={o.id}>
-                        <td className="mono">{o.object_key}</td>
-                        <td>{o.mime_type}</td>
-                        <td>{formatBytes(o.size_bytes)}</td>
-                        <td className="row-actions">
-                          <button type="button" className="btn btn-sm" onClick={() => setInspectedObject(o)}>
-                            Inspect
-                          </button>
-                          {o.mime_type.startsWith('image/') ? (
-                            <a
-                              className="btn btn-sm"
-                              target="_blank"
-                              rel="noreferrer"
-                              href={`/images/${o.id}?w=640&format=webp`}
-                            >
-                              Open WebP (640px)
-                            </a>
-                          ) : (
-                            <>
-                              <a className="btn btn-sm" target="_blank" rel="noreferrer" href={`/videos/${o.id}`}>
-                                <Video size={14} /> Stream
-                              </a>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={hlsMut.isPending}
-                                onClick={() => hlsMut.mutate(o.id)}
-                              >
-                                Generate HLS
-                              </button>
-                            </>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {section === 'sites' && (
+        );
+      case 'storage-pools':
+        return <PoolsView providers={providerList} onStatus={setStatus} />;
+      case 'providers':
+        return <ProvidersView providers={providerList} onStatus={setStatus} />;
+      case 'dam-search':
+        return (
+          <DamSearchView
+            initialQuery={damInitialQuery}
+            onInspectObject={(obj) => setInspectedObjectId(obj.id)}
+            onStatus={setStatus}
+          />
+        );
+      case 'media-player':
+        return (
+          <MediaPlayerApp
+            initialObjectId={(winProps.objectId as string | undefined) ?? inspectedObjectId}
+            objects={objectList}
+          />
+        );
+      case 'sites-manager':
+        return (
           <SitesDomainsView
-            projects={projects.data ?? []}
-            sites={sites.data ?? []}
+            projects={projectList}
+            sites={siteList}
             deployments={deployments.data ?? []}
             onStatus={setStatus}
             onRefreshAll={refreshAll}
           />
-        )}
-
-        {section === 'workflows' && <WorkflowsPluginsView onStatus={setStatus} />}
-
-        {section === 'sync' && (
+        );
+      case 'terminal':
+        return <TerminalApp onStatus={setStatus} />;
+      case 'code-editor':
+        return (
+          <CodeEditorApp
+            initialObjectId={(winProps.objectId as string | undefined) ?? null}
+            sites={siteList}
+            onStatus={setStatus}
+          />
+        );
+      case 'workflows-plugins':
+        return <WorkflowsPluginsView onStatus={setStatus} />;
+      case 'resource-monitor':
+        return <ResourceMonitorApp />;
+      case 'process-manager':
+        return <ProcessManagerApp onStatus={setStatus} />;
+      case 'transfers':
+        return <TransfersApp onStatus={setStatus} />;
+      case 'sync-manager':
+        return (
           <SyncView
-            buckets={buckets.data ?? []}
+            buckets={bucketList}
             syncMappings={syncMappings.data ?? []}
-            jobs={jobs.data ?? []}
+            jobs={jobsQuery.data ?? []}
             onStatus={setStatus}
             onRefreshAll={refreshAll}
           />
-        )}
+        );
+      case 'backups-recovery':
+        return (
+          <BackupsDiagnosticsView
+            usage={usage.data}
+            health={health.data}
+            backups={backupsQuery.data ?? []}
+            role={me.data!.role}
+            onStatus={setStatus}
+            onRefreshAll={refreshAll}
+          />
+        );
+      case 'audit-notifications':
+        return (
+          <WorkspaceEventsApp
+            events={sseEvents}
+            sseConnected={sseConnected}
+            onClearEvents={clearEvents}
+          />
+        );
+      case 'api-keys':
+        return (
+          <IdentityWorkspacesApp
+            me={me.data!}
+            onStatus={setStatus}
+            onWorkspaceSwitched={() => {
+              clearTusCursors();
+              resetForAccountSwitch();
+              qc.clear();
+              refreshAll();
+            }}
+          />
+        );
+      case 'settings':
+        return <SettingsApp onSavePreferences={savePreferences} onStatus={(m) => setStatus(m)} />;
+    }
+  };
 
-        {section === 'keys' && (
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">API Keys</h2>
-            </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const fd = new FormData(e.currentTarget);
-                const label = String(fd.get('name') || '').trim();
-                if (!label) return;
-                createKeyMut.mutate(label);
-                e.currentTarget.reset();
-              }}
-              style={{ display: 'flex', gap: 8, marginBottom: 14 }}
+  const renderWindowApp = (win: WindowInstance) => (
+    <Suspense fallback={<div className="muted">Loading {win.title}...</div>}>
+      {renderApplication(win.appId, win.id, win.props)}
+    </Suspense>
+  );
+
+  const activeWindow = windows.find((w) => w.id === activeWindowId) ?? windows[0];
+  const activeModeAppId = activeWindow?.appId ?? activeAppId;
+
+  return (
+    <div className="vc-shell">
+      <a href="#main-workarea" className="skip-link">
+        Skip to console workspace
+      </a>
+
+      {/* Top System Header (44px) */}
+      <header className="vc-header">
+        <div className="vc-header-group">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setLauncherOpen(true)}
+            aria-label="Open Application Launcher"
+          >
+            <LayoutGrid size={13} /> Apps
+          </button>
+          <StowpostLogo />
+        </div>
+
+        <div className="vc-header-group">
+          <div className="mode-switch mode-switch-desktop-only" role="group" aria-label="Operating mode">
+            <button
+              type="button"
+              aria-pressed={mode === 'workspace'}
+              onClick={() => setMode('workspace')}
             >
-              <input name="name" className="input" placeholder="Key label (e.g. ci-deploy)" required />
-              <button className="btn btn-primary" type="submit" disabled={createKeyMut.isPending}>
-                {createKeyMut.isPending ? 'Generating...' : 'Generate API Key'}
+              Workspace
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'desktop'}
+              onClick={() => setMode('desktop')}
+            >
+              Desktop
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'focus'}
+              onClick={() => setMode('focus')}
+            >
+              Focus
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setPaletteOpen(true)}
+            aria-label="Command Palette (Ctrl+K)"
+          >
+            <Command size={12} /> <span className="kbd">Ctrl+K</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={toggleSidebar}
+            title="Toggle Resource Explorer (Ctrl+B)"
+            aria-label="Toggle resource explorer"
+          >
+            <PanelLeft size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setBottomPanel(!bottomPanelOpen, 'terminal')}
+            title="Toggle Bottom Panel"
+            aria-label="Toggle bottom terminal panel"
+          >
+            <PanelBottom size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setInspectorOpen(!inspectorOpen)}
+            title="Toggle Context Inspector"
+            aria-label="Toggle context inspector"
+          >
+            <PanelRight size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+            aria-label="Toggle theme"
+          >
+            {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => void savePreferences()}>
+            Save Layout
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={async () => {
+              clearTusCursors();
+              resetForAccountSwitch();
+              await apiFetch('/v1/auth/logout', { method: 'POST' }).catch(() => {});
+              qc.clear();
+              refreshAll();
+            }}
+            aria-label="Sign Out"
+          >
+            <LogOut size={13} />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      <div className="vc-body">
+        {/* Left Navigation Rail (48px) */}
+        <aside className="vc-rail" aria-label="Application rail">
+          {RAIL_SHORTCUTS.map((item) => (
+            <button
+              key={item.appId}
+              type="button"
+              className="vc-rail-btn"
+              title={item.title}
+              aria-label={item.title}
+              aria-current={activeModeAppId === item.appId ? 'page' : undefined}
+              onClick={() => openApp(item.appId)}
+            >
+              {item.icon}
+            </button>
+          ))}
+        </aside>
+
+        {/* Operating Modes */}
+        {mode === 'desktop' ? (
+          <WindowManagerCanvas renderApp={renderWindowApp} />
+        ) : mode === 'focus' ? (
+          <main id="main-workarea" className="focus-stage">
+            <div className="tab-strip">
+              <strong style={{ fontSize: 12, paddingRight: 8 }}>
+                Focus Mode — {APP_BY_ID[activeModeAppId]?.title}
+              </strong>
+              <button type="button" className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setMode('workspace')}>
+                Exit Focus Mode
               </button>
-            </form>
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Prefix</th>
-                    <th>Status</th>
-                    <th>Created</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {keys.data?.map((k) => (
-                    <tr key={k.id}>
-                      <td>{k.name}</td>
-                      <td className="mono">sp_live_{k.key_prefix}_...</td>
-                      <td>
-                        <span className={`badge ${k.revoked_at ? 'badge-danger' : 'badge-ok'}`}>
-                          {k.revoked_at ? 'revoked' : 'active'}
+            </div>
+            <div className="vc-workarea-scroll">
+              {statusBanner && (
+                <div className={`banner ${statusBanner.isError ? 'banner-error' : 'banner-ok'}`}>
+                  <span>{statusBanner.text}</span>
+                  <button type="button" className="btn btn-sm" onClick={() => setStatusBanner(null)}>
+                    <X size={11} />
+                  </button>
+                </div>
+              )}
+              <Suspense fallback={<div className="muted">Loading application...</div>}>
+                {renderApplication(activeModeAppId, activeWindow?.id ?? 'focus-main', activeWindow?.props ?? {})}
+              </Suspense>
+            </div>
+          </main>
+        ) : (
+          /* Workspace Mode (Docked Resizable Panels) */
+          <Group orientation="horizontal" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+            {!isMobile && !sidebarCollapsed && (
+              <>
+                <Panel defaultSize={240} minSize={180} maxSize={360} className="vc-sidebar-panel">
+                  <nav className="vc-sidebar" aria-label="Resource explorer">
+                    <div className="nav-group-label">Navigation</div>
+                    <button type="button" className="nav-btn" onClick={() => openApp('explorer')}>
+                      <FolderOpen size={13} /> Home / Buckets
+                    </button>
+                    <button type="button" className="nav-btn" onClick={() => openApp('dam-search')}>
+                      <Search size={13} /> Search &amp; Collections
+                    </button>
+                    <button type="button" className="nav-btn" onClick={() => openApp('transfers')}>
+                      <UploadCloud size={13} /> Active Transfers
+                    </button>
+
+                    <div className="nav-group-label">Buckets ({bucketList.length})</div>
+                    {bucketList.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className="nav-btn"
+                        onClick={() => {
+                          const winId = openApp('explorer');
+                          setExplorerBucket(`${winId}:left`, b.id);
+                          setExplorerBucket('workspace-main:left', b.id);
+                        }}
+                      >
+                        <HardDrive size={12} /> {b.name}
+                      </button>
+                    ))}
+
+                    <div className="nav-group-label">Providers ({providerList.length})</div>
+                    {providerList.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className="nav-btn"
+                        onClick={() => openApp('providers')}
+                      >
+                        <span className={`badge ${p.health_status === 'healthy' ? 'badge-ok' : 'badge-warn'}`}>
+                          {p.kind}
                         </span>
-                      </td>
-                      <td className="mono">{formatDate(k.created_at)}</td>
-                      <td>
-                        {!k.revoked_at && (
+                        <span>{p.name}</span>
+                      </button>
+                    ))}
+                  </nav>
+                </Panel>
+                <Separator className="panel-resize-handle" />
+              </>
+            )}
+
+            <Panel minSize={isMobile ? 200 : 320}>
+              <Group orientation="vertical">
+                <Panel minSize={240}>
+                  <main id="main-workarea" className="vc-workspace-pane">
+                    {/* Open Application Tabs */}
+                    <div className="tab-strip" role="tablist" aria-label="Open workspace applications">
+                      {windows.map((w) => (
+                        <div key={w.id} style={{ display: 'inline-flex', alignItems: 'center' }}>
                           <button
                             type="button"
-                            className="btn btn-sm btn-danger"
-                            disabled={revokeKeyMut.isPending}
-                            onClick={() => revokeKeyMut.mutate(k.id)}
+                            role="tab"
+                            aria-selected={w.id === activeWindow?.id}
+                            className={`tab-pill ${w.id === activeWindow?.id ? 'tab-pill-active' : ''}`}
+                            onClick={() => focusWindow(w.id)}
                           >
-                            Revoke
+                            {w.title}
                           </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
+                          {windows.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => closeWindow(w.id)}
+                              aria-label={`Close ${w.title}`}
+                            >
+                              <X size={10} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ marginLeft: 'auto' }}
+                        onClick={() => setMode('focus')}
+                        title="Expand active tab to Focus Mode"
+                      >
+                        <Maximize2 size={11} /> Focus
+                      </button>
+                    </div>
 
-        {section === 'backups' && (
-          <BackupsDiagnosticsView
-            health={health.data}
-            usage={usage.data}
-            backups={backups.data ?? []}
-            role={me.data.role}
-            onStatus={setStatus}
-            onRefreshAll={refreshAll}
-          />
+                    <div className="vc-workarea-scroll">
+                      {statusBanner && (
+                        <div
+                          className={`banner ${statusBanner.isError ? 'banner-error' : 'banner-ok'}`}
+                          role={statusBanner.isError ? 'alert' : 'status'}
+                        >
+                          <span style={{ wordBreak: 'break-word' }}>{statusBanner.text}</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setStatusBanner(null)}
+                            aria-label="Dismiss notification"
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      )}
+
+                      <Suspense fallback={<div className="muted">Loading module...</div>}>
+                        {renderApplication(
+                          activeModeAppId,
+                          activeWindow?.id ?? 'workspace-main',
+                          activeWindow?.props ?? {}
+                        )}
+                      </Suspense>
+                    </div>
+                  </main>
+                </Panel>
+
+                {bottomPanelOpen && (
+                  <>
+                    <Separator className="panel-resize-handle-h" />
+                    <Panel defaultSize={240} minSize={140} maxSize={420}>
+                      <section className="vc-bottom-panel" aria-label="Operational bottom panel">
+                        <div className="tab-strip">
+                          <button
+                            type="button"
+                            className={`tab-pill ${bottomPanelTab === 'terminal' ? 'tab-pill-active' : ''}`}
+                            onClick={() => setBottomPanel(true, 'terminal')}
+                          >
+                            Terminal
+                          </button>
+                          <button
+                            type="button"
+                            className={`tab-pill ${bottomPanelTab === 'transfers' ? 'tab-pill-active' : ''}`}
+                            onClick={() => setBottomPanel(true, 'transfers')}
+                          >
+                            Transfers
+                          </button>
+                          <button
+                            type="button"
+                            className={`tab-pill ${bottomPanelTab === 'events' ? 'tab-pill-active' : ''}`}
+                            onClick={() => setBottomPanel(true, 'events')}
+                          >
+                            Events ({sseEvents.length})
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ marginLeft: 'auto' }}
+                            onClick={() => setBottomPanel(false)}
+                            aria-label="Close bottom panel"
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                        <div style={{ flex: 1, overflow: 'auto', padding: 8 }}>
+                          <Suspense fallback={<div className="muted">Loading panel...</div>}>
+                            {bottomPanelTab === 'terminal' ? (
+                              <TerminalApp onStatus={setStatus} />
+                            ) : bottomPanelTab === 'transfers' ? (
+                              <TransfersApp onStatus={setStatus} />
+                            ) : (
+                              <WorkspaceEventsApp
+                                events={sseEvents}
+                                sseConnected={sseConnected}
+                                onClearEvents={clearEvents}
+                              />
+                            )}
+                          </Suspense>
+                        </div>
+                      </section>
+                    </Panel>
+                  </>
+                )}
+              </Group>
+            </Panel>
+
+            {!isMobile && inspectorOpen && (
+              <>
+                <Separator className="panel-resize-handle" />
+                <Panel defaultSize={320} minSize={240} maxSize={460} className="vc-inspector-panel">
+                  <aside className="vc-inspector-pane" aria-label="Context Inspector">
+                    <ObjectInspector
+                      object={inspectedObj}
+                      providers={providerList}
+                      onClose={() => setInspectorOpen(false)}
+                      onStatus={setStatus}
+                      onOpenInEditor={(obj) =>
+                        openApp('code-editor', { title: obj.object_key, props: { objectId: obj.id }, newInstance: true })
+                      }
+                      onOpenInMediaPlayer={(obj) =>
+                        openApp('media-player', { title: obj.object_key, props: { objectId: obj.id }, newInstance: true })
+                      }
+                    />
+                  </aside>
+                </Panel>
+              </>
+            )}
+          </Group>
         )}
-      </main>
+      </div>
+
+      {/* Mobile Bottom Navigation (< 900px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+        <button
+          type="button"
+          className="mobile-bottom-btn"
+          aria-current={activeModeAppId === 'explorer' ? 'page' : undefined}
+          onClick={() => openApp('explorer')}
+        >
+          <FolderOpen size={16} />
+          <span>Explorer</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-bottom-btn"
+          onClick={() => setLauncherOpen(true)}
+        >
+          <LayoutGrid size={16} />
+          <span>Apps</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-bottom-btn"
+          aria-current={activeModeAppId === 'terminal' ? 'page' : undefined}
+          onClick={() => openApp('terminal')}
+        >
+          <TerminalIcon size={16} />
+          <span>Terminal</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-bottom-btn"
+          aria-current={activeModeAppId === 'sites-manager' ? 'page' : undefined}
+          onClick={() => openApp('sites-manager')}
+        >
+          <Globe size={16} />
+          <span>Sites</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-bottom-btn"
+          aria-current={activeModeAppId === 'settings' ? 'page' : undefined}
+          onClick={() => openApp('settings')}
+        >
+          <Monitor size={16} />
+          <span>Console</span>
+        </button>
+      </nav>
+
+      {/* Persistent Bottom Status Bar (24px) */}
+      <footer className="vc-statusbar">
+        <div className="vc-header-group">
+          <span className="vc-status-item">
+            <span className={`badge ${sseConnected ? 'badge-ok' : 'badge-warn'}`}>
+              {sseConnected ? 'LIVE SSE' : 'POLLING'}
+            </span>
+          </span>
+          <span className="vc-status-item">
+            {me.data.email} ({me.data.role})
+          </span>
+          <span className="vc-status-item">
+            Storage: {formatBytes(usage.data?.stored_bytes ?? 0)} / {formatBytes(usage.data?.quota_bytes ?? 0)}
+          </span>
+        </div>
+        <div className="vc-header-group">
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ height: 18, padding: '0 6px', fontSize: 10 }}
+            onClick={() => openApp('audit-notifications')}
+          >
+            <Bell size={10} /> {sseEvents.length}
+          </button>
+          <span className="vc-status-item">Node v{health.data?.version}</span>
+          <span className="vc-status-item">
+            <RefreshCw size={10} /> Queued: {usage.data?.queued_jobs ?? 0}
+          </span>
+        </div>
+      </footer>
+
+      <AppLauncherModal
+        open={launcherOpen}
+        onClose={() => setLauncherOpen(false)}
+        onLaunch={(id, newInst) => openApp(id, { newInstance: newInst })}
+      />
 
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        navItems={ALL_NAV_ITEMS}
-        onNavigate={setSection}
-        onInspectObject={setInspectedObject}
+        onLaunchApp={(appId, opts) => openApp(appId, opts)}
+        onInspectObject={(obj) => setInspectedObjectId(obj.id)}
         onOpenSearchInDam={(q) => {
           setDamInitialQuery(q);
-          setSection('dam');
+          openApp('dam-search');
         }}
-        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-        onRefreshAll={refreshAll}
+        onSwitchMode={setMode}
+        onToggleTheme={() => setTheme(theme === 'light' ? 'dark' : 'light')}
         onReconcileQuota={() => void reconcileQuotaAction()}
-        onExportPortability={() => void exportPortabilityAction()}
-      />
-
-      <ObjectInspector
-        object={inspectedObject}
-        providers={providerList}
-        onClose={() => setInspectedObject(null)}
-        onStatus={setStatus}
+        onRunGc={() => void runGcAction()}
+        onResetLayout={resetLayout}
       />
     </div>
   );
@@ -1230,7 +1018,7 @@ function ConsoleApp() {
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <ConsoleApp />
+      <VirtualConsoleShell />
     </QueryClientProvider>
   );
 }
